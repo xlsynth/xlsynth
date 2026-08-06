@@ -204,7 +204,12 @@ class Visitor : public AstNodeVisitorWithDefault {
         target = table_.GetColonRefTarget(direct_colon_ref);
       }
     }
-    if (!target.has_value() && !type_.IsEnum()) {
+    // A generic qualifier can resolve to a struct whose associated constant
+    // has enum type. Resolve the constant before looking up an enum member
+    // with the same spelling.
+    if ((!target.has_value() && !type_.IsEnum()) ||
+        (type_.IsEnum() && std::holds_alternative<TypeRefTypeAnnotation*>(
+                               direct_colon_ref->subject()))) {
       XLS_ASSIGN_OR_RETURN(target, converter_.ResolveColonRefTarget(
                                        direct_colon_ref, parametric_context_));
     }
