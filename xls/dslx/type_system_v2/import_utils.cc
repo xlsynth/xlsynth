@@ -660,6 +660,13 @@ absl::StatusOr<std::optional<const SumDef*>> GetSumDef(
   return sum_ref.has_value() ? std::make_optional(sum_ref->def) : std::nullopt;
 }
 
+absl::StatusOr<std::optional<const EnumDef*>> GetEnumDefForSubject(
+    const ColonRef* ref, const ImportData& import_data) {
+  TypeRefUnwrapper unwrapper(import_data);
+  XLS_RETURN_IF_ERROR(ToAstNode(ref->subject())->Accept(&unwrapper));
+  return unwrapper.GetEnumDef();
+}
+
 bool IsImport(const ColonRef* colon_ref) {
   if (colon_ref->ResolveImportSubject().has_value()) {
     return true;
