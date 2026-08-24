@@ -443,11 +443,11 @@ class TypeValidator : public AstNodeVisitorWithDefault {
     XLS_RET_CHECK(matched_type.has_value());
 
     Type* matched = const_cast<Type*>(*matched_type);
-    MatchExhaustivenessChecker exhaustiveness_checker(
-        node->matched()->span(), import_data_, ti_, *matched);
+    MatchExhaustivenessChecker exhaustiveness_checker(node->matched()->span(),
+                                                      ti_, *matched);
 
-    // Compare declarations here because a qualifier can depend on a type
-    // argument. Spellings alone are checked while populating the table.
+    // Finish resolving declarations that depend on a type argument before
+    // checking coverage. Distinct enum members can have the same wire value.
     absl::flat_hash_map<const NameDef*, Span> seen_enum_members;
     for (MatchArm* arm : node->arms()) {
       for (const PatternTree& pattern : arm->patterns()) {
@@ -463,12 +463,25 @@ class TypeValidator : public AstNodeVisitorWithDefault {
             }
           }
         }
-        if (node->IsConst()) {
-          continue;
-        }
+      }
+    }
+
+    for (MatchArm* arm : node->arms()) {
+      for (const PatternTree& pattern : arm->patterns()) {
         bool exhaustive_before = exhaustiveness_checker.IsExhaustive();
-        exhaustiveness_checker.AddPattern(pattern);
-        if (exhaustive_before) {
+        MatchExhaustivenessChecker::PatternAddResult coverage =
+            exhaustiveness_checker.AddPattern(pattern);
+        // Exact duplicates remain errors after exhaustiveness; other trailing
+        // patterns retain their warning-only behavior. Const matches share
+        // overlap checking but skip those warnings and final exhaustiveness.
+        const auto* overlap = coverage.overlap();
+        if (overlap != nullptr &&
+            (!exhaustive_before ||
+             overlap->kind == MatchPatternOverlapKind::kExactDuplicate)) {
+          return MatchPatternAlreadyCoveredStatus(
+              GetPatternSpan(pattern), overlap->previous_pattern_span,
+              PatternToString(pattern), overlap->kind, file_table_);
+        } else if (exhaustive_before && !node->IsConst()) {
           warning_collector_.Add(
               GetPatternSpan(pattern), WarningKind::kAlreadyExhaustiveMatch,
               "Match is already exhaustive before this pattern");
@@ -476,7 +489,11 @@ class TypeValidator : public AstNodeVisitorWithDefault {
       }
     }
 
-    if (!node->IsConst() && !exhaustiveness_checker.IsExhaustive()) {
+    if (node->IsConst()) {
+      return absl::OkStatus();
+    }
+
+    if (!exhaustiveness_checker.IsExhaustive()) {
       std::optional<InterpValue> sample =
           exhaustiveness_checker.SampleSimplestUncoveredValue();
       XLS_RET_CHECK(sample.has_value());

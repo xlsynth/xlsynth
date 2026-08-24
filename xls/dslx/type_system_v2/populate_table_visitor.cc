@@ -147,6 +147,12 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
           DoImportViaUse(typecheck_imported_module_, subject, &import_data_,
                          subject.name_def().span(), import_data_.file_table(),
                          import_data_.vfs()));
+      const auto* constant = std::get_if<ConstantDef*>(result.imported_member);
+      table_.SetResolvedUseImport(
+          &subject.use_tree_entry(),
+          {.module = result.imported_module,
+           .constant_name_def =
+               constant == nullptr ? nullptr : (*constant)->name_def()});
       // `use foo;` refers to a module; a later `foo::bar` ColonRef
       // resolves separately, via `GetImportedModuleInfo()`.
       if (result.imported_member == nullptr) {
@@ -324,6 +330,11 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
       XLS_ASSIGN_OR_RETURN(struct_ref,
                            GetStructOrProcRefForSubject(node, import_data_));
       if (struct_ref.has_value()) {
+        if (std::optional<ConstantDef*> constant =
+                struct_ref->def->GetImplConstant(node->attr());
+            constant.has_value()) {
+          table_.SetColonRefTarget(node, *constant);
+        }
         const TypeAnnotation* subject_annotation =
             struct_ref->type_ref_type_annotation.has_value()
                 ? *struct_ref->type_ref_type_annotation
@@ -683,6 +694,8 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
     std::vector<TypeAnnotation*> type_annotation_members;
     absl::flat_hash_map<std::string, const MatchArm*> seen_arms;
     absl::flat_hash_map<std::string, Span> seen_patterns;
+    absl::flat_hash_map<std::pair<const EnumDef*, std::string>, Span>
+        seen_enum_members;
     for (MatchArm* arm : node->arms()) {
       // Identify syntactically identical match arms.
       std::string patterns_string = PatternsToString(arm);
@@ -717,7 +730,20 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
           return DuplicateMatchPatternErrorStatus(
               it->second, GetPatternSpan(pattern), it->first, file_table_);
         }
-
+        // Resolve static qualifiers here so a duplicate declaration is
+        // diagnosed before an unrelated arm expression is typechecked.
+        if (const auto* ref = std::get_if<ColonRef*>(&pattern)) {
+          XLS_ASSIGN_OR_RETURN(std::optional<const EnumDef*> enum_def,
+                               GetEnumDefForSubject(*ref, import_data_));
+          if (enum_def.has_value() && (*enum_def)->HasValue((*ref)->attr())) {
+            auto [it, inserted] = seen_enum_members.try_emplace(
+                std::pair{*enum_def, (*ref)->attr()}, (*ref)->span());
+            if (!inserted) {
+              return DuplicateMatchPatternErrorStatus(
+                  it->second, (*ref)->span(), (*ref)->ToString(), file_table_);
+            }
+          }
+        }
         XLS_RETURN_IF_ERROR(
             table_.SetTypeVariable(ToAstNode(pattern), matched_var));
       }
