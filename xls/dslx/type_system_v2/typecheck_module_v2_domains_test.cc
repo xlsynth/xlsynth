@@ -970,6 +970,22 @@ fn f(p: Point, pair: (u16, bool), arr: u8[2], flag: bool) -> u32 {
       TypecheckSucceeds(::testing::_));
 }
 
+TEST(TypecheckV2DomainsTest, IfLetInTabulateDomain) {
+  const std::string program = R"(
+enum Option { None, Some(u8) }
+const VALUE = Option::Some(u8:7);
+#[tabulate(domains=`[if let Option::Some(_) = VALUE { u8:7 } else { u8:0 }]`)]
+fn f(x: u8) -> u8 { x }
+)";
+  EXPECT_THAT(program, TypecheckSucceeds(::testing::_));
+
+  // The domain should also typecheck when a function body triggers lowering.
+  EXPECT_THAT(program + R"(
+fn g(x: Option) -> u8 { if let Option::Some(v) = x { v } else { u8:0 } }
+)",
+              TypecheckSucceeds(::testing::_));
+}
+
 TEST(TypecheckV2DomainsTest, TabulateDomainsCountMismatchTooMany) {
   EXPECT_THAT(
       R"(
