@@ -506,6 +506,10 @@ absl::StatusOr<std::vector<SpecializationPart>> DescribeSpecialization(
 
 }  // namespace type_system_internal
 
+size_t HashTypeForSumCache(const Type& type) {
+  return HashSumArgumentType(type);
+}
+
 Type::~Type() = default;
 
 std::string Type::ToStringInternal(FullyQualify fully_qualify,
