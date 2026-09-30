@@ -52,6 +52,36 @@ TEST(NameUniquerTest, SimpleUniquer) {
   EXPECT_EQ("abc__5", uniquer.GetSanitizedUniqueName("abc"));
 }
 
+TEST(NameUniquerTest, ClonePreservesSuffixHistoryAndIsIndependent) {
+  NameUniquer original("__", {"reserved"});
+  EXPECT_EQ(original.GetSanitizedUniqueName("foo"), "foo");
+  EXPECT_EQ(original.GetSanitizedUniqueName("foo"), "foo__1");
+  EXPECT_EQ(original.GetSanitizedUniqueName("foo"), "foo__2");
+  EXPECT_THAT(original.ReleaseIdentifier("foo__1"), IsOk());
+  EXPECT_THAT(original.ReserveIdentifier("foo__8"), IsOk());
+  EXPECT_EQ(original.GetSanitizedUniqueName("reserved"), "_reserved");
+  EXPECT_EQ(original.GetSanitizedUniqueName("bar__7"), "bar__7");
+  EXPECT_EQ(original.GetSanitizedUniqueName("bar__7"), "bar__1");
+
+  NameUniquer cloned = original.Clone();
+  EXPECT_THAT(cloned.GetOriginalName("foo__2"), Optional(std::string("foo")));
+  EXPECT_THAT(cloned.GetOriginalName("bar__1"), Optional(std::string("bar__7")));
+  NameUniquer* uniquers[] = {&original, &cloned};
+  for (NameUniquer* uniquer : uniquers) {
+    EXPECT_EQ(uniquer->GetSanitizedUniqueName("foo"), "foo__3");
+    EXPECT_EQ(uniquer->GetSanitizedUniqueName("foo__1"), "foo__1");
+    EXPECT_EQ(uniquer->GetSanitizedUniqueName("foo__8"), "foo__4");
+    EXPECT_EQ(uniquer->GetSanitizedUniqueName("reserved"), "_reserved__1");
+  }
+  EXPECT_THAT(cloned.ReleaseIdentifier("foo"), IsOk());
+  EXPECT_THAT(cloned.TryReclaimUnqualifiedName("foo__2"),
+              IsOkAndHolds(Optional(std::string("foo"))));
+  EXPECT_FALSE(original.IsNameAvailable("foo__2"));
+  EXPECT_EQ(original.GetSanitizedUniqueName("foo"), "foo__5");
+  EXPECT_THAT(cloned.ReserveIdentifier("clone_only"), IsOk());
+  EXPECT_EQ(original.GetSanitizedUniqueName("clone_only"), "clone_only");
+}
+
 TEST(NameUniquerTest, ReserveIdentifier) {
   NameUniquer uniquer("__");
   EXPECT_THAT(uniquer.ReserveIdentifier("foo"), IsOk());
