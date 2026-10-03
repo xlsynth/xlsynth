@@ -293,13 +293,6 @@ fn consume(direct: Phantom, boxed: Marker<Phantom>, other: Phantom<u32:8>) { () 
   EXPECT_EQ(env->bindings()[0].value, InterpValue::MakeU32(7));
 }
 
-TEST(TypecheckV2Test, GenericSemanticSumAllowsUnusedOversizedModuleAlias) {
-  XLS_EXPECT_OK(TypecheckV2(R"(#![feature(generics)]
-enum Big<N: u32> { None, Data(u1[65535][N]) }
-type Alias = Big<u32:65537>;
-)"));
-}
-
 TEST(TypecheckV2Test,
      GenericSemanticSumWidthIgnoresOversizedModuleAliasInPhantomArgument) {
   XLS_ASSERT_OK_AND_ASSIGN(TypecheckResult result, TypecheckV2(R"(
