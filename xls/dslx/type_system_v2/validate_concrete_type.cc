@@ -18,10 +18,12 @@
 #include <string>
 #include <string_view>
 #include <variant>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -49,6 +51,7 @@
 #include "xls/dslx/type_system/parametric_env.h"
 #include "xls/dslx/type_system/type.h"
 #include "xls/dslx/type_system/type_info.h"
+#include "xls/dslx/type_system/type_zero_value.h"
 #include "xls/dslx/type_system/unwrap_meta_type.h"
 #include "xls/dslx/type_system_v2/import_utils.h"
 #include "xls/dslx/type_system_v2/inference_table.h"
@@ -79,15 +82,34 @@ bool ContainsIoObject(const Type& type) {
   return false;
 }
 
-bool SupportsEquality(const Type& type, const ImportData& import_data) {
+bool SupportsEquality(
+    const Type& type, const ImportData& import_data,
+    absl::flat_hash_set<const std::vector<SumTypeVariant>*>& checked_sums) {
   if (IsBitsLike(type) || type.IsEnum()) {
     return true;
   }
   if (type.IsArray()) {
-    return SupportsEquality(type.AsArray().element_type(), import_data);
+    return SupportsEquality(type.AsArray().element_type(), import_data,
+                            checked_sums);
+  }
+  if (type.IsSum()) {
+    const auto& variants = type.AsSum().variants();
+    // Sum clones share their immutable variants. Check repeated descriptions
+    // only once, including when a constructor has two copies of a nested sum.
+    if (checked_sums.insert(&variants).second) {
+      for (const SumTypeVariant& variant : variants) {
+        for (int64_t i = 0; i < variant.size(); ++i) {
+          if (!SupportsEquality(variant.GetMemberType(i), import_data,
+                                checked_sums)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
   }
   auto member_supports_equality = [&](const std::unique_ptr<Type>& member) {
-    return SupportsEquality(*member, import_data);
+    return SupportsEquality(*member, import_data, checked_sums);
   };
   if (type.IsTuple()) {
     return absl::c_all_of(type.AsTuple().members(), member_supports_equality);
@@ -294,6 +316,7 @@ class TypeValidator : public AstNodeVisitorWithDefault {
             {"assert_ne", &TypeValidator::ValidateEqualityAssertion},
             {"cover!", &TypeValidator::ValidateCoverInvocation},
             {"decode", &TypeValidator::ValidateDecodeInvocation},
+            {"gate!", &TypeValidator::ValidateGateInvocation},
             {"update", &TypeValidator::ValidateUpdateInvocation},
             {"widening_cast", &TypeValidator::ValidateWideningCastInvocation}};
 
@@ -810,7 +833,8 @@ class TypeValidator : public AstNodeVisitorWithDefault {
   absl::Status ValidateEqualityOperand(const Span& span,
                                        std::string_view operation,
                                        const Type& operand_type) {
-    if (SupportsEquality(operand_type, import_data_)) {
+    absl::flat_hash_set<const std::vector<SumTypeVariant>*> checked_sums;
+    if (SupportsEquality(operand_type, import_data_, checked_sums)) {
       return absl::OkStatus();
     }
     return TypeInferenceErrorStatus(
@@ -832,6 +856,17 @@ class TypeValidator : public AstNodeVisitorWithDefault {
     // TODO(williamjhuang) - After TIv2 is enabled the validation logic should
     // move here.
     return ValidateCoverBuiltinInvocation(file_table_, &invocation);
+  }
+
+  absl::Status ValidateGateInvocation(const Invocation& invocation,
+                                      const FunctionType& signature) {
+    const Type& operand = *signature.params()[1];
+    if (TypeContainsSemanticSum(operand)) {
+      // A disabled gate drives every bit to zero, including the sum tag.
+      return ValidateZeroValue(operand, import_data_, invocation.span());
+    } else {
+      return absl::OkStatus();
+    }
   }
 
   absl::Status ValidateDecodeInvocation(const Invocation& invocation,
