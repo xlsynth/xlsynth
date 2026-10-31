@@ -23,7 +23,6 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xls/dslx/frontend/aggregate_construction.h"
@@ -71,12 +70,6 @@ absl::StatusOr<NamedFieldCorrespondence> ValidateAndBindNamedMembers(
     const NamedFields& formal_members, std::string_view aggregate_name,
     bool is_struct, bool requires_all_members, const FileTable& file_table,
     bool allow_default_io_members = false);
-
-// Rejects payload member types not supported by phase-one semantic sums.
-absl::Status ValidatePhase1SumPayloadMemberType(
-    const SumDef& sum_def, const SumVariant& variant,
-    const TypeAnnotation* member_annotation, const Type& member_type,
-    const FileTable& file_table);
 
 // Returns `argument` as a type annotation or value expression, or an error
 // if its kind does not match `binding`. For a type argument, returns the
