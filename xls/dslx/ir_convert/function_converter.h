@@ -400,6 +400,8 @@ class FunctionConverter {
   absl::Status HandleConstantDef(const ConstantDef* node);
 
   absl::Status HandleFor(const For* node);
+  absl::Status NoteLoopBinding(const AstNode* source, BValue value);
+  absl::Status NoteLoopPatternBindings(const PatternTree& pattern);
   absl::Status HandleFormatMacro(const FormatMacro* node);
 
   // Helper that adds a parameter for the induction variable node for a ranged

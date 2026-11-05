@@ -257,6 +257,22 @@ bool xls_dslx_typechecked_module_convert_to_ir(
     struct xls_dslx_typechecked_module* tm,
     struct xls_dslx_import_data* import_data, char** error_out, char** ir_out);
 
+// Called during conversion for values bound by a DSLX for-loop. The function
+// and node id identify a value in the returned IR. A binder or named iterable
+// has a source_name. A computed iterable has its printed DSLX in source_expr.
+// An unnamed aggregate has neither. Strings last for the call, the checked
+// type for the lifetime of import_data. Discard the entries if conversion fails.
+typedef void (*xls_dslx_loop_binding_callback)(
+    void* user_data, const char* ir_function, int64_t ir_node_id,
+    const char* source_name, const struct xls_dslx_type* concrete_type,
+    const char* source_expr);
+
+bool xls_dslx_typechecked_module_convert_to_ir_with_loop_bindings(
+    struct xls_dslx_typechecked_module* tm,
+    struct xls_dslx_import_data* import_data,
+    xls_dslx_loop_binding_callback callback, void* user_data, char** error_out,
+    char** ir_out);
+
 struct xls_dslx_module* xls_dslx_typechecked_module_get_module(
     struct xls_dslx_typechecked_module*);
 struct xls_dslx_type_info* xls_dslx_typechecked_module_get_type_info(
@@ -796,7 +812,7 @@ bool xls_dslx_type_to_string(const struct xls_dslx_type*, char** error_out,
 
 // Note: on success the caller owns `is_signed` and `size` and must free them
 // via `xls_dslx_type_dim_free`.
-bool xls_dslx_type_is_bits_like(struct xls_dslx_type*,
+bool xls_dslx_type_is_bits_like(const struct xls_dslx_type*,
                                 struct xls_dslx_type_dim** is_signed,
                                 struct xls_dslx_type_dim** size);
 
@@ -821,7 +837,8 @@ const struct xls_dslx_type* xls_dslx_type_struct_get_member_type(
     const struct xls_dslx_type* type, int64_t index);
 
 // Precondition: xls_dslx_type_is_enum
-struct xls_dslx_enum_def* xls_dslx_type_get_enum_def(struct xls_dslx_type*);
+struct xls_dslx_enum_def* xls_dslx_type_get_enum_def(
+    const struct xls_dslx_type*);
 
 // Precondition: xls_dslx_type_is_struct
 struct xls_dslx_struct_def* xls_dslx_type_get_struct_def(
@@ -837,11 +854,12 @@ bool xls_dslx_type_get_struct_parametric_env(
 
 // Precondition: xls_dslx_type_is_array
 struct xls_dslx_type* xls_dslx_type_array_get_element_type(
-    struct xls_dslx_type*);
+    const struct xls_dslx_type*);
 
 // Note: returned xls_dslx_type_dim is owned by the caller and must be
 // deallocated.
-struct xls_dslx_type_dim* xls_dslx_type_array_get_size(struct xls_dslx_type*);
+struct xls_dslx_type_dim* xls_dslx_type_array_get_size(
+    const struct xls_dslx_type*);
 
 // -- type_dim (deduced type information)
 
@@ -866,13 +884,6 @@ bool xls_dslx_type_dim_get_as_int64(struct xls_dslx_type_dim*, char** error_out,
                                     int64_t* result_out);
 
 void xls_dslx_type_dim_free(struct xls_dslx_type_dim*);
-
-// Precondition: `type` must be an array type.
-struct xls_dslx_type* xls_dslx_type_array_get_element_type(
-    struct xls_dslx_type* type);
-
-struct xls_dslx_type_dim* xls_dslx_type_array_get_size(
-    struct xls_dslx_type* type);
 
 // Rewrites invocations in the given module according to the rules. Returns a
 // new typechecked module installed in the import graph under `install_subject`.
