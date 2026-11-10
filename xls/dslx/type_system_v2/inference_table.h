@@ -42,6 +42,7 @@
 #include "xls/dslx/frontend/ast_node.h"
 #include "xls/dslx/interp_value.h"
 #include "xls/dslx/type_system/parametric_env.h"
+#include "xls/dslx/type_system/type.h"
 #include "xls/dslx/type_system/type_info.h"
 #include "xls/dslx/type_system_v2/type_annotation_utils.h"
 
@@ -422,6 +423,15 @@ class InferenceTable {
   virtual absl::StatusOr<const NameRef*> DefineParametricVariable(
       const ParametricBinding& binding) = 0;
 
+  // Creates a context-free reference to an already validated, resolved
+  // parametric value for substitution into type/constexpr expressions. The
+  // annotation must have all prior parametric bindings substituted. Each call
+  // creates a distinct definition, visible from every descendant of type_info's
+  // root, with a name that cannot collide with source identifiers.
+  virtual absl::StatusOr<NameRef*> MakeParametricValueReference(
+      Module& module, const TypeAnnotation* annotation, const Type& type,
+      const InterpValue& value, TypeInfo& type_info) = 0;
+
   // Defines an invocation context for a parametric function, giving its
   // associated parametric variables distinct value expression storage for that
   // context. Note that the `caller` must only be `nullopt` if the invocation is
@@ -504,17 +514,29 @@ class InferenceTable {
   virtual absl::Status SetTypeVariable(const AstNode* node,
                                        const NameRef* type) = 0;
 
-  // Returns the binding for the original constructor expression, recording
-  // `construction` only if the expression has no binding yet. For example,
-  // registering an invocation and a copy made by `InferenceTable::Clone`
-  // returns the same binding.
-  //
-  // The returned pointer remains valid for the lifetime of the table.
-  virtual const BoundConstruction* RegisterBoundConstruction(
-      BoundConstruction construction) = 0;
+  // Registers an ordinary function call so the resolver can typecheck it before
+  // resolving its result type variable. Can be called before or after
+  // `SetTypeVariable`. Repeated calls have no effect. Do not register
+  // constructor invocations.
+  virtual void RegisterInvocation(const Invocation* invocation) = 0;
 
+  // Registers `construction` for its original constructor expression and
+  // `context`, or returns the existing binding for that pair. Omit `context` if
+  // the target is statically known. For a generic target such as `T { x: v }`,
+  // register the binding in the caller context once `T` is resolved.
+  //
+  // The table owns the immutable binding. The returned pointer remains valid
+  // for the lifetime of the table.
+  virtual const BoundConstruction* RegisterBoundConstruction(
+      BoundConstruction construction,
+      std::optional<const ParametricContext*> context = std::nullopt) = 0;
+
+  // Looks up the original constructor expression in `context`, then falls back
+  // to a binding recorded without a context. If neither exists, returns
+  // `std::nullopt` without caching the unsuccessful lookup.
   virtual std::optional<const BoundConstruction*> GetBoundConstruction(
-      const Expr* expression) const = 0;
+      const Expr* expression,
+      std::optional<const ParametricContext*> context = std::nullopt) const = 0;
 
   // E::V(x) and f(x) are both Invocation nodes. Use GetBoundConstruction
   // to check whether a particular node has been bound to a constructor.
