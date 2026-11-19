@@ -1491,6 +1491,24 @@ TEST_P(ChainedLetDagDepthTest,
 INSTANTIATE_TEST_SUITE_P(ChainedLetDagDepths, ChainedLetDagDepthTest,
                          ::testing::Values(32, 256, 1024));
 
+void BM_ConcatOfExplicitWidthSlices(benchmark::State& state) {
+  std::string source = "fn f(x: u64) -> u32 {\n  let v0 = u32:0;\n";
+  for (int64_t i = 0; i < state.range(0); ++i) {
+    absl::StrAppendFormat(&source, "  let v%d = v%d ^ (", i + 1, i);
+    for (int64_t j = 0; j < 32; ++j) {
+      absl::StrAppendFormat(&source, "%sx[%d+:uN[1]]",
+                            j == 0 ? "" : " ++ ", (11 * i + 7 * j) % 64);
+    }
+    source += ");\n";
+  }
+  absl::StrAppendFormat(&source, "  v%d\n}\n", state.range(0));
+  for (auto _ : state) {
+    XLS_ASSERT_OK_AND_ASSIGN(TypecheckResult result, TypecheckV2(source));
+    benchmark::DoNotOptimize(result.tm.module);
+  }
+}
+BENCHMARK(BM_ConcatOfExplicitWidthSlices)->Arg(1)->Arg(8)->Arg(64);
+
 void BM_ChainedLetDagFeedingParametricInvocations(benchmark::State& state) {
   const std::string program = GenerateChainedLetDagProgram(state.range(0));
   for (auto _ : state) {
