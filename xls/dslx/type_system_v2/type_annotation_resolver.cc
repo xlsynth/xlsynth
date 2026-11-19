@@ -1018,7 +1018,8 @@ class StatefulResolver : public TypeAnnotationResolver {
     ReplaceIndirectTypeAnnotationsVisitor(
         Module& module, const InferenceTable& table, StatefulResolver& resolver,
         std::optional<const ParametricContext*> parametric_context,
-        std::optional<const AstNode*> context_node, TypeAnnotationFilter filter)
+        std::optional<const AstNode*> context_node,
+        TypeAnnotationFilter& filter)
         : module_(module),
           table_(table),
           resolver_(resolver),
@@ -1124,7 +1125,7 @@ class StatefulResolver : public TypeAnnotationResolver {
     StatefulResolver& resolver_;
     std::optional<const ParametricContext*> parametric_context_;
     std::optional<const AstNode*> context_node_;
-    TypeAnnotationFilter filter_;
+    TypeAnnotationFilter& filter_;
     const TypeAnnotation* result_ = nullptr;
   };
 
@@ -1134,7 +1135,7 @@ class StatefulResolver : public TypeAnnotationResolver {
       const AstNode* node,
       std::optional<const ParametricContext*> parametric_context,
       std::optional<const AstNode*> context_node,
-      const TypeAnnotation* annotation, TypeAnnotationFilter filter) {
+      const TypeAnnotation* annotation, TypeAnnotationFilter& filter) {
     ReplaceIndirectTypeAnnotationsVisitor visitor(
         module_, table_, *this, parametric_context, context_node, filter);
     XLS_RETURN_IF_ERROR(node->Accept(&visitor));
