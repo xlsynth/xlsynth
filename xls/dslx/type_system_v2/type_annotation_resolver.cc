@@ -1246,6 +1246,9 @@ class StatefulResolver : public TypeAnnotationResolver {
   // values owned by annotation->owner().
   absl::StatusOr<const TypeAnnotation*> ReplaceForeignConstantRefs(
       const TypeAnnotation* annotation) {
+    if (import_data_.CanRuleOutForeignConstantDefinitions(&module_)) {
+      return annotation;
+    }
     // Find all the foreign name refs in `annotation`.
     FreeVariables vars =
         GetFreeVariablesByLambda(annotation, [&](const NameRef& ref) -> bool {

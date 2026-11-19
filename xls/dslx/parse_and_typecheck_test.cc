@@ -36,6 +36,7 @@
 #include "xls/dslx/interp_value.h"
 #include "xls/dslx/ir_convert/convert_options.h"
 #include "xls/dslx/type_system/type_info.h"
+#include "xls/dslx/type_system_v2/populate_table.h"
 #include "xls/dslx/virtualizable_file_system.h"
 #include "xls/dslx/warning_collector.h"
 #include "xls/dslx/warning_kind.h"
@@ -60,6 +61,65 @@ absl::StatusOr<InterpValue> GetConstantValue(const TypecheckedModule& tm,
                                              std::string_view name) {
   XLS_ASSIGN_OR_RETURN(ConstantDef * cd, tm.module->GetConstantDef(name));
   return tm.type_info->GetConstExpr(cd->value());
+}
+
+TEST(ParseAndTypecheckTest, ForeignConstantSearchWithOnlyBuiltinImports) {
+  ImportData imports = CreateImportDataForTest();
+  WarningCollector warnings(imports.enabled_warnings());
+  auto* table = imports.GetOrCreateInferenceTable();
+
+  EXPECT_FALSE(imports.CanRuleOutForeignConstantDefinitions(nullptr));
+  XLS_ASSERT_OK(PopulateBuiltinStubs(&imports, &warnings, table));
+  EXPECT_TRUE(imports.CanRuleOutForeignConstantDefinitions(nullptr));
+
+  XLS_ASSERT_OK_AND_ASSIGN(
+      auto closed, ParseModule("fn f(x: u7) -> u7 { x }", "closed.x", "closed",
+                               imports.file_table()));
+  XLS_ASSERT_OK(PopulateTable(table, closed.get(), &imports, &warnings,
+                              /*typecheck_imported_module=*/nullptr));
+  EXPECT_TRUE(imports.CanRuleOutForeignConstantDefinitions(nullptr));
+
+  XLS_ASSERT_OK_AND_ASSIGN(
+      auto with_constant,
+      ParseModule("const W = u32:7; fn f(x: uN[W]) -> u7 { x }", "width.x",
+                  "width", imports.file_table()));
+  XLS_ASSERT_OK(PopulateTable(table, with_constant.get(), &imports, &warnings,
+                              /*typecheck_imported_module=*/nullptr));
+  EXPECT_FALSE(imports.CanRuleOutForeignConstantDefinitions(nullptr));
+  EXPECT_TRUE(imports.CanRuleOutForeignConstantDefinitions(with_constant.get()));
+  EXPECT_FALSE(imports.CanRuleOutForeignConstantDefinitions(closed.get()));
+
+  XLS_ASSERT_OK_AND_ASSIGN(
+      auto second_owner,
+      ParseModule("const W = u32:8; fn f(x: uN[W]) -> u8 { x }", "other.x",
+                  "other", imports.file_table()));
+  XLS_ASSERT_OK(PopulateTable(table, second_owner.get(), &imports, &warnings,
+                              /*typecheck_imported_module=*/nullptr));
+  EXPECT_FALSE(
+      imports.CanRuleOutForeignConstantDefinitions(with_constant.get()));
+  EXPECT_FALSE(imports.CanRuleOutForeignConstantDefinitions(second_owner.get()));
+}
+
+TEST(ParseAndTypecheckTest, ForeignConstantSearchWithCachedModule) {
+  ImportData imports = CreateImportDataForTest();
+  XLS_ASSERT_OK(ParseAndTypecheck("pub fn id(x: u7) -> u7 { x }", "helper.x",
+                                  "helper", &imports)
+                    .status());
+  EXPECT_FALSE(imports.CanRuleOutForeignConstantDefinitions(nullptr));
+
+  constexpr std::string_view kTypes = R"(
+pub const WIDTH = u32:7;
+pub type Word = uN[WIDTH];
+pub fn id(x: Word) -> Word { x }
+)";
+  XLS_ASSERT_OK(ParseAndTypecheck(kTypes, "types.x", "types", &imports).status());
+  constexpr std::string_view kConsumer = R"(
+import types;
+fn main(x: u7) -> u7 { types::id(x) }
+)";
+  XLS_ASSERT_OK(
+      ParseAndTypecheck(kConsumer, "consumer.x", "consumer", &imports).status());
+  EXPECT_FALSE(imports.CanRuleOutForeignConstantDefinitions(nullptr));
 }
 
 TEST(ParseAndTypecheckTest,
