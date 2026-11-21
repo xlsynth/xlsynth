@@ -229,11 +229,11 @@ absl::StatusOr<TypeRefTypeAnnotation*> MakeNestedStructRef(
     Module& module, const StructDefBase& def, const StructMemberNode& member,
     const StructType& struct_type, std::string_view trait_name) {
   const StructDef& nested = struct_type.nominal_type();
+  const auto dims = struct_type.nominal_type_dims_by_identifier();
   std::vector<ExprOrType> parametrics;
   for (const ParametricBinding* binding : nested.parametric_bindings()) {
-    const auto it = struct_type.nominal_type_dims_by_identifier().find(
-        binding->identifier());
-    if (it == struct_type.nominal_type_dims_by_identifier().end()) {
+    const auto it = dims.find(binding->identifier());
+    if (it == dims.end()) {
       break;
     }
     const InterpValue& value = it->second.value();
