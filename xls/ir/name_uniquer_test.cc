@@ -109,6 +109,51 @@ TEST(NameUniquerTest, ReserveIdentifier) {
   EXPECT_EQ("qux__3", uniquer.GetSanitizedUniqueName("qux"));
 }
 
+TEST(NameUniquerTest, ReserveExactNumericSpellings) {
+  NameUniquer uniquer("__");
+  EXPECT_THAT(uniquer.ReserveIdentifier("Slot__01"), IsOk());
+  EXPECT_THAT(uniquer.ReserveIdentifier("Slot__1"), IsOk());
+  EXPECT_THAT(uniquer.ReserveIdentifier("Slot__01"), Not(IsOk()));
+  EXPECT_EQ(uniquer.GetSanitizedUniqueName("Slot__01"), "Slot__01__1");
+  NameUniquer clone = uniquer.Clone();
+  EXPECT_THAT(clone.ReleaseIdentifier("Slot__01"), IsOk());
+  EXPECT_THAT(clone.ReserveIdentifier("Slot__01"), IsOk());
+  EXPECT_THAT(uniquer.ReserveIdentifier("Slot__01"), Not(IsOk()));
+  uniquer.Reset();
+  EXPECT_THAT(uniquer.ReserveIdentifier("Slot__1"), IsOk());
+  EXPECT_THAT(uniquer.ReserveIdentifier("Slot__01"), IsOk());
+  EXPECT_THAT(uniquer.ReserveIdentifier("__01"), IsOk());
+  EXPECT_TRUE(uniquer.IsNameAvailable("__1"));
+  EXPECT_THAT(uniquer.ReserveIdentifier("__1"), IsOk());
+  EXPECT_FALSE(uniquer.IsNameAvailable("__1"));
+  EXPECT_THAT(uniquer.TryReclaimUnqualifiedName("__1"),
+              IsOkAndHolds(std::nullopt));
+  EXPECT_EQ(uniquer.GetSanitizedUniqueName("__01"), "__01__1");
+  EXPECT_EQ(uniquer.GetSanitizedUniqueName("__1"), "name__1");
+  EXPECT_THAT(uniquer.ReleaseIdentifier("__1"), IsOk());
+  EXPECT_TRUE(uniquer.IsNameAvailable("__1"));
+  EXPECT_FALSE(uniquer.IsNameAvailable("name__1"));
+}
+
+TEST(NameUniquerTest, ReleaseNumericNameWithNestedPrefixTracker) {
+  NameUniquer uniquer("__");
+  EXPECT_THAT(uniquer.ReserveIdentifier("Slot__1__2"), IsOk());
+  EXPECT_THAT(uniquer.ReserveIdentifier("Slot__1"), IsOk());
+  EXPECT_THAT(uniquer.ReleaseIdentifier("Slot__1"), IsOk());
+  EXPECT_EQ(uniquer.GetSanitizedUniqueName("Slot__1"), "Slot__1");
+}
+
+TEST(NameUniquerTest, ReleaseRequiresExactNumericSpelling) {
+  NameUniquer uniquer("__");
+  EXPECT_THAT(uniquer.ReserveIdentifier("Slot__1"), IsOk());
+  EXPECT_THAT(uniquer.ReleaseIdentifier("Slot__01"), Not(IsOk()));
+  EXPECT_EQ(uniquer.GetSanitizedUniqueName("Slot__1"), "Slot__2");
+  EXPECT_THAT(uniquer.ReserveIdentifier("Slot__01"), IsOk());
+  EXPECT_THAT(uniquer.ReleaseIdentifier("Slot__01"), IsOk());
+  EXPECT_THAT(uniquer.ReleaseIdentifier("Slot__01"), Not(IsOk()));
+  EXPECT_THAT(uniquer.ReserveIdentifier("Slot__1"), Not(IsOk()));
+}
+
 TEST(NameUniquerTest, DifferentSeparator) {
   NameUniquer uniquer(".");
 
