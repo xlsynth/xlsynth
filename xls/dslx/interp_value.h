@@ -43,6 +43,9 @@
 namespace xls::dslx {
 
 class Type;
+class SpecializationType;
+using CheckedTypeView =
+    std::variant<const Type*, std::shared_ptr<const SpecializationType>>;
 
 struct RangeData;
 
@@ -363,9 +366,10 @@ class InterpValue {
     virtual ~TypeReferenceData() = default;
     // Defines a symmetric equivalence relation on concrete specializations.
     virtual bool IsSameSpecialization(const TypeReferenceData& other) const = 0;
-    // The resolved type, borrowed for the lifetime of this reference data.
-    virtual const Type& type() const = 0;
-    // Returns the standalone MangleType encoding of type().
+    // The checked identity. A physical type is borrowed for this object's
+    // lifetime. A compact type can be shared without materializing its fields.
+    virtual CheckedTypeView identity() const = 0;
+    // Returns the standalone MangleType encoding of identity().
     // Equivalent specializations must either both fail or return identical
     // names. Distinct specializations must have distinct successful names.
     // Environment hashing and IR symbol naming rely on this contract.
@@ -374,7 +378,7 @@ class InterpValue {
 
   // Creates a concrete generic type binding. The annotation and any nominal
   // declarations referenced by the checked type are borrowed. Their modules
-  // must outlive the value. The checked data owns the resolved type.
+  // must outlive the value. The checked data owns the resolved identity.
   static InterpValue MakeTypeReference(
       const TypeAnnotation* annotation,
       std::shared_ptr<const TypeReferenceData> checked_type) {

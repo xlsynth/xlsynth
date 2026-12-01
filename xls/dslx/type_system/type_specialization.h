@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "absl/status/statusor.h"
+#include "xls/dslx/interp_value.h"
 
 namespace xls::dslx {
 
@@ -67,7 +68,7 @@ struct NominalPart {
 
 using SpecializationPart =
     std::variant<SpecializationKind, int64_t, std::string_view, NominalPart,
-                 const Type*, const InterpValue*>;
+                 CheckedTypeView, const InterpValue*>;
 
 // Describes one level of a checked type for both specialization equality and
 // mangling. The kind comes first, followed by its distinguishing properties.
@@ -75,7 +76,9 @@ using SpecializationPart =
 // pointers refer to child types or binding values. The result borrows from
 // type and its declarations.
 absl::StatusOr<std::vector<SpecializationPart>> DescribeSpecialization(
-    const Type& type);
+    CheckedTypeView type);
+
+bool IsSameSpecialization(CheckedTypeView lhs, CheckedTypeView rhs);
 
 }  // namespace type_system_internal
 }  // namespace xls::dslx

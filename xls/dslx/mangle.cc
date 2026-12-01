@@ -134,23 +134,34 @@ std::string FrameIdentifier(std::string_view identifier) {
 }
 // LINT.ThenChange(//xls/build_rules/xls_ir_rules.bzl)
 
+absl::StatusOr<std::string> MangleCheckedType(CheckedTypeView type);
+
 class CheckedTypeReferenceData final : public InterpValue::TypeReferenceData {
  public:
   explicit CheckedTypeReferenceData(std::unique_ptr<const Type> type)
       : type_(std::move(type)) {}
 
-  const Type& type() const override { return *type_; }
+  explicit CheckedTypeReferenceData(SpecializationTypePtr type)
+      : type_(std::move(type)) {}
+
+  CheckedTypeView identity() const override {
+    if (const auto* compact = std::get_if<SpecializationTypePtr>(&type_)) {
+      return *compact;
+    }
+    return std::get<std::unique_ptr<const Type>>(type_).get();
+  }
 
   bool IsSameSpecialization(const TypeReferenceData& other) const override {
-    return type_->IsSameSpecialization(other.type());
+    return type_system_internal::IsSameSpecialization(identity(),
+                                                      other.identity());
   }
 
   absl::StatusOr<std::string> GetSpecializationName() const override {
-    return MangleType(*type_);
+    return MangleCheckedType(identity());
   }
 
  private:
-  std::unique_ptr<const Type> type_;
+  std::variant<std::unique_ptr<const Type>, SpecializationTypePtr> type_;
 };
 
 // A single level of grammar text, split at its child types. Intern children
@@ -170,10 +181,10 @@ struct TypeDescription {
 
 class TypeDescriptions {
  public:
-  absl::StatusOr<const TypeDescription*> Intern(const Type& type);
+  absl::StatusOr<const TypeDescription*> Intern(CheckedTypeView type);
 
  private:
-  absl::Status AppendChild(TypeDescription& desc, const Type& child) {
+  absl::Status AppendChild(TypeDescription& desc, CheckedTypeView child) {
     XLS_ASSIGN_OR_RETURN(const TypeDescription* canonical, Intern(child));
     desc.contains_sum |= canonical->contains_sum;
     desc.children.emplace_back(std::move(desc.suffix), canonical);
@@ -197,7 +208,7 @@ absl::Status TypeDescriptions::AppendBinding(TypeDescription& desc,
       XLS_ASSIGN_OR_RETURN(const auto* checked,
                            value.GetCheckedTypeReference());
       desc.suffix += "t";
-      return AppendChild(desc, checked->type());
+      return AppendChild(desc, checked->identity());
     }
     case BindingKind::kBits: {
       const auto& bits = value.GetBitsOrDie();
@@ -223,19 +234,24 @@ absl::Status TypeDescriptions::AppendBinding(TypeDescription& desc,
 }
 
 absl::StatusOr<const TypeDescription*> TypeDescriptions::Intern(
-    const Type& type) {
-  const auto* sum = dynamic_cast<const SumType*>(&type);
-  const void* storage = &type;
-  if (sum != nullptr) {
-    storage = &sum->variants();
+    CheckedTypeView type) {
+  const void* storage;
+  if (const auto* physical = std::get_if<const Type*>(&type)) {
+    storage = *physical;
+    if (const auto* sum = dynamic_cast<const SumType*>(*physical)) {
+      storage = &sum->variants();
+    }
+  } else {
+    storage = std::get<SpecializationTypePtr>(type).get();
   }
   if (auto it = visited_.find(storage); it != visited_.end()) {
     return it->second;
   }
   TypeDescription desc;
-  desc.contains_sum = sum != nullptr;
   XLS_ASSIGN_OR_RETURN(std::vector<SpecializationPart> parts,
                        type_system_internal::DescribeSpecialization(type));
+  desc.contains_sum = std::get<SpecializationKind>(parts.front()) ==
+                      SpecializationKind::kSum;
   for (const SpecializationPart& part : parts) {
     if (const auto* kind = std::get_if<SpecializationKind>(&part)) {
       desc.suffix.append(KindTag(*kind));
@@ -251,8 +267,8 @@ absl::StatusOr<const TypeDescription*> TypeDescriptions::Intern(
       if (nominal->identifier.has_value()) {
         desc.suffix.append(FrameIdentifier(*nominal->identifier));
       }
-    } else if (const auto* child = std::get_if<const Type*>(&part)) {
-      XLS_RETURN_IF_ERROR(AppendChild(desc, **child));
+    } else if (const auto* child = std::get_if<CheckedTypeView>(&part)) {
+      XLS_RETURN_IF_ERROR(AppendChild(desc, *child));
     } else {
       XLS_RETURN_IF_ERROR(
           AppendBinding(desc, *std::get<const InterpValue*>(part)));
@@ -311,9 +327,7 @@ absl::StatusOr<std::string> MangleInterpValue(const InterpValue& value) {
                          absl::StrJoin(members, "_"));
 }
 
-}  // namespace
-
-absl::StatusOr<std::string> MangleType(const Type& type) {
+absl::StatusOr<std::string> MangleCheckedType(CheckedTypeView type) {
   TypeDescriptions descriptions;
   XLS_ASSIGN_OR_RETURN(const TypeDescription* root, descriptions.Intern(type));
   absl::flat_hash_map<const TypeDescription*, size_t> ordinals;
@@ -322,11 +336,25 @@ absl::StatusOr<std::string> MangleType(const Type& type) {
   return result;
 }
 
+}  // namespace
+
+absl::StatusOr<std::string> MangleType(const Type& type) {
+  return MangleCheckedType(&type);
+}
+
 InterpValue MakeCheckedTypeReference(const TypeAnnotation* annotation,
                                      std::unique_ptr<const Type> type) {
   CHECK(type != nullptr);
   return InterpValue::MakeTypeReference(
       annotation, std::make_shared<CheckedTypeReferenceData>(std::move(type)));
+}
+
+InterpValue MakeCheckedTypeReference(const TypeAnnotation* annotation,
+                                     SpecializationTypePtr identity) {
+  CHECK(identity != nullptr);
+  return InterpValue::MakeTypeReference(
+      annotation,
+      std::make_shared<CheckedTypeReferenceData>(std::move(identity)));
 }
 
 // LINT.IfChange
