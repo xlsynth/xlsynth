@@ -55,6 +55,10 @@ absl::StatusOr<std::string> MangleType(const Type& type);
 // for comparison and MangleType for naming. The caller owns the annotation.
 InterpValue MakeCheckedTypeReference(const TypeAnnotation* annotation,
                                      std::unique_ptr<const Type> type);
+// Binds a checked identity without expanding a nominal argument's members.
+InterpValue MakeCheckedTypeReference(
+    const TypeAnnotation* annotation,
+    std::shared_ptr<const SpecializationType> identity);
 
 // Returns the mangled name of a function with the given parametric bindings.
 absl::StatusOr<std::string> MangleDslxName(

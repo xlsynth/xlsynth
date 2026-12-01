@@ -206,6 +206,28 @@ TEST_F(TypedMangleTest, NominalNameFramesIdentifiersAndSortsBindings) {
                                {"N", InterpValue::MakeU8(255)}});
   EXPECT_THAT(MangleType(type),
               IsOkAndHolds("r8_my_5Fmod1_S2_1_Nv8_ff_1_Ttu32_"));
+
+  // A phantom argument uses the compact identity in a checked reference.
+  // It must agree with the original type both before and after reconstruction.
+  auto* annotation = module_.Make<BuiltinTypeAnnotation>(
+      Span::Fake(), BuiltinType::kU32,
+      module_.GetOrCreateBuiltinNameDef(BuiltinType::kU32));
+  auto shape = SpecializationTypeShape::FromType(type);
+  auto physical = TypeReference(type.CloneToUnique());
+  auto compact =
+      MakeCheckedTypeReference(annotation, shape->description().identity);
+  EXPECT_EQ(physical, compact);
+  EXPECT_EQ(compact, physical);
+  EXPECT_THAT(compact.GetTypeReferenceSpecializationName(),
+              IsOkAndHolds("r8_my_5Fmod1_S2_1_Nv8_ff_1_Ttu32_"));
+  auto materialized = shape->Materialize();
+  EXPECT_TRUE(type.IsSameSpecialization(*materialized));
+  EXPECT_TRUE(materialized->IsSameSpecialization(type));
+  EXPECT_THAT(MangleType(*materialized),
+              IsOkAndHolds("r8_my_5Fmod1_S2_1_Nv8_ff_1_Ttu32_"));
+  type.SetNominalTypeBindings({{"T", TypeReference(BitsType::MakeU32())},
+                               {"N", InterpValue::MakeU8(254)}});
+  EXPECT_NE(TypeReference(type.CloneToUnique()), compact);
 }
 
 TEST_F(TypedMangleTest, DistinguishesDottedAndUnderscoredModules) {

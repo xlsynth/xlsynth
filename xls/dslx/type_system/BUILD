@@ -39,6 +39,7 @@ cc_library(
         "type_specialization.h",
     ],
     deps = [
+        ":parametric_env",
         "//xls/common/status:ret_check",
         "//xls/common/status:status_macros",
         "//xls/dslx:channel_direction",
@@ -342,6 +343,7 @@ cc_test(
     srcs = ["type_info_test.cc"],
     deps = [
         ":parametric_env",
+        ":type",
         ":type_info",
         ":typecheck_test_utils",
         "//xls/common:xls_gunit_main",
