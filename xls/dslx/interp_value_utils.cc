@@ -88,10 +88,6 @@ absl::StatusOr<Bits> FlattenValueForType(const Type& type,
 absl::Status ValidateEncodedSumShape(const InterpValue& value,
                                      const SumType& sum_type);
 
-absl::StatusOr<InterpValue> DecodeRawSumValue(const SumType& sum_type,
-                                              const InterpValue& tag,
-                                              const InterpValue& payload_slot);
-
 absl::StatusOr<Bits> FlattenAggregateMembers(
     absl::Span<const std::unique_ptr<Type>> members,
     absl::Span<const InterpValue> values) {
@@ -335,9 +331,13 @@ absl::Status ValidateEncodedSumShape(const InterpValue& value,
 
 absl::StatusOr<InterpValue> DecodeRawSumValue(const SumType& sum_type,
                                               const InterpValue& tag,
-                                              const InterpValue& payload_slot) {
+                                              const InterpValue& payload_slot,
+                                              SumValidation sum_validation) {
   InterpValue raw_value = internal::CreateEncodedSumTuple(tag, payload_slot);
   XLS_RETURN_IF_ERROR(ValidateEncodedSumShape(raw_value, sum_type));
+  if (sum_validation == SumValidation::kRepresentation) {
+    return raw_value;
+  }
 
   const SumTypeEncoding encoding(sum_type);
   absl::StatusOr<SumTypeEncoding::VariantInfo> variant =
@@ -1270,10 +1270,12 @@ absl::StatusOr<std::vector<InterpValue>> SignConvertArgs(
   return converted;
 }
 
-// Nested sums are validated by their outermost owning sum after restoration;
-// validating every intermediate subtree would make a linear chain quadratic.
-absl::StatusOr<InterpValue> ValueToInterpValue(const Value& v,
-                                               const Type* type) {
+namespace {
+
+// Check nested constructors at their outermost owning sum when requested.
+// Validating every intermediate subtree would make a linear chain quadratic.
+absl::StatusOr<InterpValue> ValueToInterpValueImpl(
+    const Value& v, const Type* type, SumValidation sum_validation) {
   if (type != nullptr && type->IsSum()) {
     const SumType& sum_type = type->AsSum();
     if (v.kind() != ValueKind::kTuple || v.elements().size() != 2 ||
@@ -1290,16 +1292,18 @@ absl::StatusOr<InterpValue> ValueToInterpValue(const Value& v,
           sum_type.nominal_type().identifier(), 1,
           v.elements().at(1).elements().size()));
     }
-    XLS_ASSIGN_OR_RETURN(InterpValue tag,
-                         ValueToInterpValue(v.elements().at(0), nullptr));
+    XLS_ASSIGN_OR_RETURN(
+        InterpValue tag,
+        ValueToInterpValueImpl(v.elements().at(0), nullptr, sum_validation));
     XLS_ASSIGN_OR_RETURN(
         InterpValue payload_slot,
-        ValueToInterpValue(v.elements().at(1).elements().at(0), nullptr));
+        ValueToInterpValueImpl(v.elements().at(1).elements().at(0), nullptr,
+                               sum_validation));
     if (!tag.IsUBits() || !payload_slot.IsUBits()) {
       return absl::InvalidArgumentError(
           "Expected raw sum tag and payload slot to be unsigned bits.");
     }
-    return DecodeRawSumValue(sum_type, tag, payload_slot);
+    return DecodeRawSumValue(sum_type, tag, payload_slot, sum_validation);
   }
 
   switch (v.kind()) {
@@ -1382,8 +1386,9 @@ absl::StatusOr<InterpValue> ValueToInterpValue(const Value& v,
       std::vector<InterpValue> members;
       for (int64_t i = 0; i < v.elements().size(); ++i) {
         const Value& e = v.elements()[i];
-        XLS_ASSIGN_OR_RETURN(InterpValue iv,
-                             ValueToInterpValue(e, get_type(i)));
+        XLS_ASSIGN_OR_RETURN(
+            InterpValue iv,
+            ValueToInterpValueImpl(e, get_type(i), sum_validation));
         members.push_back(iv);
       }
       if (v.kind() == ValueKind::kTuple) {
@@ -1397,9 +1402,10 @@ absl::StatusOr<InterpValue> ValueToInterpValue(const Value& v,
   }
 }
 
-absl::StatusOr<std::vector<InterpValue>> ParseArgs(
+absl::StatusOr<std::vector<InterpValue>> ParseArgsImpl(
     std::string_view args_text,
-    absl::optional_ref<const FunctionType> fn_type) {
+    absl::optional_ref<const FunctionType> fn_type,
+    SumValidation sum_validation) {
   args_text = absl::StripAsciiWhitespace(args_text);
   std::vector<std::string_view> pieces;
   if (!args_text.empty()) {
@@ -1417,13 +1423,32 @@ absl::StatusOr<std::vector<InterpValue>> ParseArgs(
                                         absl::StripAsciiWhitespace(pieces[i])));
     const Type* type =
         fn_type.has_value() ? fn_type->params()[i].get() : nullptr;
-    XLS_ASSIGN_OR_RETURN(InterpValue value, ValueToInterpValue(raw, type));
+    XLS_ASSIGN_OR_RETURN(InterpValue value,
+                         ValueToInterpValueImpl(raw, type, sum_validation));
     if (type != nullptr) {
-      XLS_RETURN_IF_ERROR(ValidateInterpValueMatchesType(value, *type));
+      XLS_RETURN_IF_ERROR(ValidateValue(value, *type, sum_validation));
     }
     args.push_back(std::move(value));
   }
   return args;
+}
+
+}  // namespace
+
+absl::StatusOr<InterpValue> ValueToInterpValue(const Value& v,
+                                               const Type* type) {
+  return ValueToInterpValueImpl(v, type, SumValidation::kDeclaredConstructors);
+}
+
+absl::StatusOr<std::vector<InterpValue>> ParseArgs(
+    std::string_view args_text,
+    absl::optional_ref<const FunctionType> fn_type) {
+  return ParseArgsImpl(args_text, fn_type, SumValidation::kDeclaredConstructors);
+}
+
+absl::StatusOr<std::vector<InterpValue>> ParseArgsForEvaluation(
+    std::string_view args_text, const FunctionType& fn_type) {
+  return ParseArgsImpl(args_text, fn_type, SumValidation::kRepresentation);
 }
 
 absl::StatusOr<std::vector<std::vector<InterpValue>>> ParseArgsBatch(

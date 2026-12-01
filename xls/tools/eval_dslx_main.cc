@@ -92,7 +92,7 @@ static absl::Status RealMain(
   XLS_ASSIGN_OR_RETURN(const dslx::FunctionType* fn_type,
                        tm.type_info->GetItemAs<dslx::FunctionType>(f));
   XLS_ASSIGN_OR_RETURN(std::vector<dslx::InterpValue> args,
-                       dslx::ParseArgs(args_text, *fn_type));
+                       dslx::ParseArgsForEvaluation(args_text, *fn_type));
 
   XLS_ASSIGN_OR_RETURN(std::unique_ptr<dslx::BytecodeFunction> bf,
                        dslx::BytecodeEmitter::Emit(&import_data, tm.type_info,

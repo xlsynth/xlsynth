@@ -215,11 +215,18 @@ absl::StatusOr<InterpValue> ValueToInterpValue(const Value& v,
 // `bits[32]:6; (bits[8]:2, bits[16]:4)`.
 //
 // With a concrete fn_type, converts and validates each argument according to
-// its parameter type, including signedness within aggregates. Without fn_type,
-// preserves the IR structure and treats all bits as unsigned.
+// its parameter type, including signedness within aggregates and all active
+// sum constructors. Without fn_type, preserves the IR structure and treats
+// all bits as unsigned.
 absl::StatusOr<std::vector<InterpValue>> ParseArgs(
     std::string_view args_text,
     absl::optional_ref<const FunctionType> fn_type = std::nullopt);
+
+// Parses typed arguments for source evaluation. Packed sums keep their raw
+// tag and payload bits after checking the representation. The DSLX operation
+// that observes the sum determines whether a tag is valid.
+absl::StatusOr<std::vector<InterpValue>> ParseArgsForEvaluation(
+    std::string_view args_text, const FunctionType& fn_type);
 
 // Calls ParseArgs without a function type for each line of input.
 absl::StatusOr<std::vector<std::vector<InterpValue>>> ParseArgsBatch(
