@@ -3144,8 +3144,25 @@ bool xls_dslx_type_get_struct_parametric_env(
                             record.nominal_type().identifier());
     return false;
   }
+  BindingMetadata metadata;
+  if (env != nullptr &&
+      std::any_of(env->bindings().begin(), env->bindings().end(),
+                  BindingNeedsTypeLookup)) {
+    const auto* info = record.parametric_type_info();
+    ImportDataHandle* owner =
+        info == nullptr ? nullptr : FindOwningImportData(*info);
+    if (owner == nullptr) {
+      *error_out = xls::ToOwnedCString(
+          "Missing checked context for bindings of struct " +
+          record.nominal_type().identifier());
+      return false;
+    }
+    absl::MutexLock owner_lock(&owner->mutex);
+    metadata = MakeBindingMetadata(*env, &record.nominal_type(), info, *owner);
+  }
   *env_out = reinterpret_cast<xls_dslx_parametric_env*>(
-      new ParametricEnvHandle(env ? *env : xls::dslx::ParametricEnv()));
+      new ParametricEnvHandle(env ? *env : xls::dslx::ParametricEnv(),
+                              std::move(metadata)));
   return true;
 }
 

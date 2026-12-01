@@ -55,6 +55,7 @@
 namespace xls::dslx {
 
 class ParametricEnv;
+class TypeInfo;
 class BitsType;
 class TupleType;
 class StructType;
@@ -580,10 +581,12 @@ class StructType : public StructTypeBase {
              const StructDef& struct_def,
              absl::flat_hash_map<std::string, TypeDim>
                  nominal_type_dims_by_identifier = {},
-             std::shared_ptr<const ParametricEnv> value_parametrics = nullptr)
+             std::shared_ptr<const ParametricEnv> value_parametrics = nullptr,
+             const TypeInfo* parametric_type_info = nullptr)
       : StructTypeBase(std::move(members), struct_def,
                        std::move(nominal_type_dims_by_identifier)),
-        value_parametrics_(std::move(value_parametrics)) {}
+        value_parametrics_(std::move(value_parametrics)),
+        parametric_type_info_(parametric_type_info) {}
 
   absl::Status Accept(TypeVisitor& v) const override {
     return v.HandleStruct(*this);
@@ -593,7 +596,7 @@ class StructType : public StructTypeBase {
     auto result =
         std::make_unique<StructType>(CloneSpan(members()), nominal_type(),
                                      nominal_type_dims_by_identifier(),
-                                     value_parametrics_);
+                                     value_parametrics_, parametric_type_info_);
     result->SetNominalTypeBindings(nominal_type_bindings());
     return result;
   }
@@ -605,6 +608,10 @@ class StructType : public StructTypeBase {
     return value_parametrics_.get();
   }
 
+  // The concrete context holds each formal's checked type. Its owner must
+  // be alive during reflection, just as for the struct declaration.
+  const TypeInfo* parametric_type_info() const { return parametric_type_info_; }
+
   const StructDef& nominal_type() const {
     return *dynamic_cast<const StructDef*>(&struct_def_base());
   }
@@ -615,6 +622,7 @@ class StructType : public StructTypeBase {
 
  private:
   std::shared_ptr<const ParametricEnv> value_parametrics_;
+  const TypeInfo* parametric_type_info_;
 };
 
 // Represents a proc that is formatted like a struct and may contain members

@@ -2731,6 +2731,82 @@ type Unparameterized = Plain;
   }
 }
 
+TEST(XlsCApiTest, ReflectedStructBindingsRetainSumTypes) {
+  constexpr char kProgram[] = R"(
+enum Choice { None, Some(u8) }
+enum Other { None, Some(u8) }
+fn f<W: Choice>() -> u32 { u32:1 }
+struct S<V: Choice, U: Other, N: u32 = {f<V>()}> {}
+type T = S<{Choice::Some(u8:3)}, {Other::Some(u8:3)}>;
+)";
+  auto* owner = xls_dslx_import_data_create(
+      std::string(xls::kDefaultDslxStdlibPath).c_str(), nullptr, 0);
+  xls_dslx_typechecked_module* tm = nullptr;
+  xls_dslx_parametric_env* env = nullptr;
+  xls_dslx_invocation_callee_data_array* calls = nullptr;
+  char* error = nullptr;
+  absl::Cleanup cleanup([&] {
+    xls_c_str_free(error);
+    xls_dslx_invocation_callee_data_array_free(calls);
+    xls_dslx_parametric_env_free(env);
+    xls_dslx_typechecked_module_free(tm);
+    xls_dslx_import_data_free(owner);
+  });
+  ASSERT_TRUE(xls_dslx_parse_and_typecheck(kProgram, "reflect.x", "reflect",
+                                           owner, &error, &tm))
+      << error;
+  auto* module = xls_dslx_typechecked_module_get_module(tm);
+  auto* info = xls_dslx_typechecked_module_get_type_info(tm);
+  auto* alias = xls_dslx_module_get_type_definition_as_type_alias(module, 3);
+  const auto* type = xls_dslx_type_info_get_type_type_annotation(
+      info, xls_dslx_type_alias_get_type_annotation(alias));
+  ASSERT_NE(type, nullptr);
+  ASSERT_TRUE(xls_dslx_type_get_struct_parametric_env(type, &error, &env))
+      << error;
+  ASSERT_EQ(xls_dslx_parametric_env_get_binding_count(env), 3);
+  // The environment is sorted by name (N, U, V), unlike the declaration.
+  auto* other = xls_dslx_parametric_env_get_binding_value(env, 1);
+  auto* choice = xls_dslx_parametric_env_get_binding_value(env, 2);
+  char* text = xls_dslx_interp_value_to_string(choice);
+  EXPECT_STREQ(text, "Choice::Some(u8:3)");
+  xls_c_str_free(text);
+
+  auto* f = xls_dslx_module_member_get_function(
+      xls_dslx_module_get_member(module, 2));
+  calls = xls_dslx_type_info_get_unique_invocation_callee_data(info, f);
+  ASSERT_EQ(xls_dslx_invocation_callee_data_array_get_count(calls), 1);
+  auto* callee = xls_dslx_invocation_callee_data_get_callee_bindings(
+      xls_dslx_invocation_callee_data_array_get(calls, 0));
+  auto* argument = xls_dslx_parametric_env_get_binding_value(callee, 0);
+  // V and f's W are the same Choice. U has identical bits but a different type.
+  xls_dslx_interp_value* same[] = {choice, argument};
+  xls_dslx_interp_value* mixed[] = {choice, other};
+  xls_dslx_interp_value* array = nullptr;
+  EXPECT_TRUE(xls_dslx_interp_value_make_array(2, same, &error, &array))
+      << error;
+  xls_dslx_interp_value_free(array);
+  xls_c_str_free(error);
+  error = nullptr;
+  array = nullptr;
+  EXPECT_FALSE(xls_dslx_interp_value_make_array(2, mixed, &error, &array));
+  EXPECT_NE(error, nullptr);
+  EXPECT_EQ(array, nullptr);
+  xls_dslx_interp_value_free(array);
+
+  auto* clone = xls_dslx_parametric_env_clone(env);
+  auto* value = xls_dslx_interp_value_clone(choice);
+  std::move(cleanup).Invoke();
+  text = xls_dslx_parametric_env_to_string(clone);
+  EXPECT_STREQ(text,
+               "{N: u32:1, U: Other::Some(u8:3), V: Choice::Some(u8:3)}");
+  xls_c_str_free(text);
+  xls_dslx_parametric_env_free(clone);
+  text = xls_dslx_interp_value_to_string(value);
+  EXPECT_STREQ(text, "Choice::Some(u8:3)");
+  xls_c_str_free(text);
+  xls_dslx_interp_value_free(value);
+}
+
 TEST(XlsCApiTest, DslxInspectImportModuleMember) {
   const char kImported[] = "pub const VALUE = u32:7;";
   XLS_ASSERT_OK_AND_ASSIGN(xls::TempDirectory tempdir,

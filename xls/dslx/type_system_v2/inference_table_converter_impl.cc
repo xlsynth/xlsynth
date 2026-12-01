@@ -2504,7 +2504,8 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
             std::move(member_types),
             *absl::down_cast<const StructDef*>(struct_def_base),
             absl::flat_hash_map<std::string, TypeDim>{},
-            std::move(value_parametrics));
+            std::move(value_parametrics),
+            struct_context ? (*struct_context)->type_info() : nullptr);
         type->SetNominalTypeBindings(std::move(nominal_bindings));
         XLS_RETURN_IF_ERROR(
             AddCachedType(struct_def_base, struct_context, *type));
