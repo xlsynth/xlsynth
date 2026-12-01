@@ -2263,6 +2263,19 @@ TEST(InterpValueHelpersTest,
   EXPECT_EQ(GetLeafChannelReferences(pair.second).size(), 6);
 }
 
+TEST(InterpValueHelpersTest, TypedParseArgsRejectsUndeclaredSumTag) {
+  FileTable file_table;
+  Module module("test", /*fs_path=*/std::nullopt, file_table);
+  const SumType sum_type = MakeMixedPayloadSumType(module);
+  std::vector<std::unique_ptr<Type>> params;
+  params.push_back(sum_type.CloneToUnique());
+  const FunctionType fn_type(std::move(params), sum_type.CloneToUnique());
+
+  EXPECT_THAT(ParseArgs("(bits[2]:3, (bits[16]:0))", fn_type),
+              StatusIs(absl::StatusCode::kNotFound,
+                       HasSubstr("No variant with tag bits")));
+}
+
 TEST(InterpValueHelpersTest, ValueToInterpValueSumPreservesMalformedTag) {
   FileTable file_table;
   Module module("test", /*fs_path=*/std::nullopt, file_table);

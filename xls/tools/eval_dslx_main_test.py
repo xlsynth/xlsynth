@@ -25,6 +25,30 @@ from xls.common import test_base
 
 EVAL_DSLX_MAIN_PATH = runfiles.get_path('xls/tools/eval_dslx_main')
 
+_NESTED_SUM_MATCH = """
+enum Inner: u2 { A() = 0, B(s8) = 1 }
+enum Outer: u2 { Wrap(Inner) = 0, Unit = 1 }
+fn main(x: Outer) -> s8 {
+  match x {
+    Outer::Wrap(Inner::B(n)) => n >> u32:1,
+    _ => s8:40,
+    invalid! => s8:99,
+  }
+}
+"""
+
+_AGGREGATE_WITH_SUM = """
+#![feature(generics)]
+enum Inner: u2 { A() = 0, B(s8) = 1 }
+enum Flavor: u2 { Plain = 0, Rich = 1 }
+struct Packet { items: Inner[1], flavor: Flavor, number: s8 }
+fn identity<T: type>(x: T) -> T { x }
+fn main(x: (Packet, token)) -> (Inner, Flavor, s8) {
+  let (packet, _tok) = x;
+  (identity(packet.items[u32:0]), packet.flavor, packet.number)
+}
+"""
+
 
 class EvalDslxMainTest(parameterized.TestCase):
 
@@ -79,6 +103,66 @@ class EvalDslxMainTest(parameterized.TestCase):
     )
     self.assertEqual(result.returncode, 1, result.stderr)
     self.assertIn('Use a non-parametric wrapper', result.stderr)
+
+  def test_signed_identity_through_concrete_wrapper(self):
+    result = self._eval(
+        'fn identity<N: u32>(x: sN[N]) -> sN[N] { x }\n'
+        'fn main(x: s8) -> s8 { identity(x) }',
+        'bits[8]:0xff',
+    )
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(result.stdout.strip(), 'Result: s8:-1')
+
+  @parameterized.named_parameters(
+      ('signed_payload', '0x180', 's8:-64'),
+      ('invalid_inner_tag_falls_through_to_wildcard', '0x300', 's8:40'),
+  )
+  def test_match_nested_sum(self, payload, expected):
+    result = self._eval(
+        _NESTED_SUM_MATCH, f'(bits[2]:0, (bits[10]:{payload}))'
+    )
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(result.stdout.strip(), f'Result: {expected}')
+
+  def test_invalid_outer_tag_fails_at_match(self):
+    result = self._eval(_NESTED_SUM_MATCH, '(bits[2]:3, (bits[10]:0))')
+    self.assertEqual(result.returncode, 1, result.stderr)
+    self.assertIn(
+        'Semantic sum observer received a malformed value', result.stderr
+    )
+
+  def test_preserves_raw_sum_and_typed_siblings_in_aggregate(self):
+    result = self._eval(
+        _AGGREGATE_WITH_SUM,
+        '(([(bits[2]:3, (bits[8]:0xa5))], bits[2]:1, bits[8]:0xff), token)',
+    )
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(
+        result.stdout.strip(), 'Result: ((u2:3, (u8:165)), Flavor:1, s8:-1)'
+    )
+
+  def test_rejects_undeclared_enum_member_beside_raw_sum(self):
+    result = self._eval(
+        _AGGREGATE_WITH_SUM,
+        '(([(bits[2]:3, (bits[8]:0xa5))], bits[2]:3, bits[8]:0xff), token)',
+    )
+    self.assertEqual(result.returncode, 1, result.stderr)
+    self.assertIn('expected a declared member', result.stderr)
+
+  @parameterized.named_parameters(
+      ('missing_payload_tuple', '(bits[2]:0, bits[10]:0)', 'payload tuple'),
+      ('wrong_tag_width', '(bits[1]:0, (bits[10]:0))', 'expected a 2-bit tag'),
+      (
+          'wrong_payload_width',
+          '(bits[2]:0, (bits[9]:0))',
+          'expected a 10-bit payload slot',
+      ),
+  )
+  def test_rejects_malformed_sum_representation(self, inputs, diagnostic):
+    result = self._eval(_NESTED_SUM_MATCH, inputs)
+    self.assertEqual(result.returncode, 1, result.stderr)
+    self.assertIn('INVALID_ARGUMENT', result.stderr)
+    self.assertIn(diagnostic, result.stderr)
 
 
 if __name__ == '__main__':
