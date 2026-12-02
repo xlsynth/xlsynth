@@ -399,7 +399,7 @@ enum class RawOperation {
   kNestedPattern,
 };
 
-// Both boundary inputs are literal tuples. In particular, neither creation of
+// All boundary inputs are literal tuples. In particular, neither creation of
 // bytecode arguments nor the expected result invokes semantic sum conversion.
 struct RawSumArgument {
   dslx::InterpValue bytecode;
@@ -457,10 +457,20 @@ std::string NestedRawProgram(int64_t narrow_width, int64_t wide_width,
                       "_ => u16:256, invalid! => u16:257,\n} }\n");
       break;
     case RawOperation::kCompare:
-      absl::StrAppend(&program,
-                      "fn main(x: Envelope, y: Envelope) -> (bool, bool, "
-                      "Envelope, Envelope) {\n",
-                      "(x == y, x != y, x, y) }\n");
+      absl::StrAppend(&program, R"(
+fn main(x: Envelope, y: Envelope, expected: Message)
+    -> (bool, bool, bool, bool, Envelope, Envelope) {
+  let in_pattern = match x {
+    Envelope::Wrapped(expected) => true,
+    _ => false,
+  };
+  let in_body = match x {
+    Envelope::Wrapped(child) => child == expected,
+    _ => false,
+  };
+  (x == y, x != y, in_pattern, in_body, x, y)
+}
+)");
       break;
     case RawOperation::kConstantPattern:
       absl::StrAppend(&program, "fn main(x: Envelope) -> bool { ",
@@ -536,7 +546,6 @@ void NestedRawInputBatchesRespectObservation(
             other_inner_bits,
         16);
     const bool malformed = tag != 0 && tag != 2;
-    const bool other_malformed = other_tag != 0 && other_tag != 2;
     std::vector<dslx::InterpValue> bytecode_args;
     std::vector<Value> ir_args;
     Value expected;
@@ -577,18 +586,24 @@ void NestedRawInputBatchesRespectObservation(
         expected = Value(UBits(tag == 2 ? payload & narrow_mask : 256, 16));
         break;
       case RawOperation::kCompare: {
-        bytecode_args = {outer.bytecode, other_outer.bytecode};
-        ir_args = {outer.ir, other_outer.ir};
-        source_observes_malformed = malformed || other_malformed;
-        // Bytecode rejects either malformed operand. Lowered equality instead
-        // compares its tag and the final Narrow constructor's active bits.
-        const uint64_t meaningful_mask = tag == 0 ? wide_mask : narrow_mask;
+        const RawSumArgument other_inner =
+            MakeRawSumArgument(other_tag, 2, other_payload, wide_width);
+        bytecode_args = {outer.bytecode, other_outer.bytecode,
+                         other_inner.bytecode};
+        ir_args = {outer.ir, other_outer.ir, other_inner.ir};
+        // Only Wide (0) and Narrow (2) have active payload bits.
+        uint64_t active_mask = 0;
+        if (tag == 0) {
+          active_mask = wide_mask;
+        } else if (tag == 2) {
+          active_mask = narrow_mask;
+        }
         const bool equal =
             tag == other_tag &&
-            (payload & meaningful_mask) == (other_payload & meaningful_mask);
-        expected =
-            Value::Tuple({Value(UBits(equal, 1)), Value(UBits(!equal, 1)),
-                          outer.ir, other_outer.ir});
+            (payload & active_mask) == (other_payload & active_mask);
+        const Value eq(UBits(equal, 1));
+        expected = Value::Tuple(
+            {eq, Value(UBits(!equal, 1)), eq, eq, outer.ir, other_outer.ir});
         break;
       }
       case RawOperation::kConstantPattern:
@@ -606,12 +621,9 @@ void NestedRawInputBatchesRespectObservation(
     if (source_observes_malformed) {
       ASSERT_FALSE(interpreted.ok());
       EXPECT_EQ(interpreted.status().code(), absl::StatusCode::kInternal);
-      const std::string_view observer =
-          operation == RawOperation::kCompare ? "equality" : "observer";
       EXPECT_TRUE(
           absl::StrContains(interpreted.status().message(),
-                            absl::StrCat("Semantic sum ", observer,
-                                         " received a malformed value")))
+                            "Semantic sum observer received a malformed value"))
           << interpreted.status();
     } else {
       XLS_ASSERT_OK(interpreted.status());
@@ -646,16 +658,23 @@ TEST(SemanticSumRawBoundaryFuzzTest, NestedRawOperationWitnesses) {
         RawOperation::kInspect, RawOperation::kInspectInvalid,
         RawOperation::kCompare, RawOperation::kConstantPattern,
         RawOperation::kNestedPattern}) {
-    for (uint8_t tag : {uint8_t{0}, uint8_t{2}, uint8_t{3}}) {
+    for (uint8_t tag : {uint8_t{0}, uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
       NestedRawOperationsRespectObservation(4, 8, operation, tag, 0xf1, tag,
                                             0x01, 0x3f);
     }
   }
-  // Meaningful-bit and tag differences must survive the padding comparison.
-  NestedRawOperationsRespectObservation(2, 5, RawOperation::kCompare, 2, 0x11,
-                                        2, 0x12, 0x1ff);
-  NestedRawOperationsRespectObservation(2, 5, RawOperation::kCompare, 3, 0x11,
-                                        1, 0x11, 0x1ff);
+  // Change the low bits that would be active for the last constructor.
+  for (uint8_t tag : {uint8_t{1}, uint8_t{2}, uint8_t{3}}) {
+    NestedRawOperationsRespectObservation(2, 5, RawOperation::kCompare, tag,
+                                          0x01, tag, 0x02, 0x1ff);
+  }
+  // Distinct tags differ even when all payload bits agree.
+  for (uint8_t tag : {uint8_t{0}, uint8_t{1}}) {
+    NestedRawOperationsRespectObservation(2, 5, RawOperation::kCompare, 3, 0x11,
+                                          tag, 0x11, 0x1ff);
+    NestedRawOperationsRespectObservation(2, 5, RawOperation::kCompare, tag,
+                                          0x11, 3, 0x11, 0x1ff);
+  }
 }
 
 FUZZ_TEST(SemanticSumRawBoundaryFuzzTest, NestedRawOperationsRespectObservation)
@@ -674,9 +693,12 @@ TEST(SemanticSumRawBoundaryFuzzTest, NestedRawBatchInputIsolation) {
   // Alternate valid and malformed inputs, equality outcomes, and dirty padding.
   // Reversing the same sequence must not change any input's independent oracle.
   std::vector<RawInput> inputs = {
-      {0, 0xff, 0, 0xff, 0},      {3, 0xf1, 3, 0x01, 0xffff},
-      {2, 0xf1, 2, 0x01, 0xffff}, {1, 0xff, 0, 0xff, 0},
-      {2, 0x01, 2, 0x02, 0},      {0, 0, 0, 0, 0xffff}};
+      {0, 0xff, 0, 0xff, 0},      {1, 0xff, 0, 0xff, 0},
+      {3, 0x01, 3, 0x02, 0xffff}, {0, 0xff, 1, 0xff, 0},
+      {2, 0xf1, 2, 0x01, 0xffff}, {1, 0x01, 3, 0x01, 0},
+      {1, 0x01, 1, 0x02, 0},      {3, 0x01, 1, 0x01, 0xffff},
+      {3, 0x02, 3, 0x01, 0},      {2, 0x01, 2, 0x02, 0},
+      {1, 0x02, 1, 0x01, 0xffff}, {0, 0xf1, 0, 0x01, 0xffff}};
   for (RawOperation operation :
        {RawOperation::kForward, RawOperation::kWrap, RawOperation::kBind,
         RawOperation::kInspect, RawOperation::kInspectInvalid,

@@ -92,11 +92,9 @@ absl::StatusOr<BValue> UnpackPackedSumPayload(
     absl::FunctionRef<absl::StatusOr<xls::Type*>(const Type&)> resolve_type,
     const SourceInfo& loc);
 
-// Compares tags and only the selected payload, ignoring padding recursively.
-// If a sum declares variants, equal undeclared tags use the last variant's
-// payload interpretation. A sum with no variants has no fallback and compares
-// its raw representation, so it compares equal exactly when the tag bits match.
-// This operation does not assert tag validity.
+// Compares tag bits and, for equal declared tags, the active payload fields
+// recursively. Equal undeclared tags compare equal regardless of payload bits.
+// This includes sums with no variants. Padding is ignored at every level.
 absl::StatusOr<BValue> BuildPackedSumEquality(BuilderBase& builder,
                                               const Type& type, BValue lhs,
                                               BValue rhs,

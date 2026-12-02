@@ -911,6 +911,57 @@ TEST(InterpValueHelpersTest, IndexedPackedSumUsesSparseSemanticTags) {
               IsOkAndHolds(testing::ElementsAre(InterpValue::MakeU8(0xa6))));
   EXPECT_THAT(GetSumPayloadValues(sum_type, packed(0, 0)),
               StatusIs(absl::StatusCode::kNotFound, HasSubstr("No variant")));
+  EXPECT_THAT(SemanticValuesEqual(packed(0, 1), packed(0, 2), sum_type),
+              IsOkAndHolds(true));
+  EXPECT_THAT(SemanticValuesEqual(packed(0, 1), packed(2, 1), sum_type),
+              IsOkAndHolds(false));
+  EXPECT_THAT(SemanticValuesEqual(packed(7, 1), packed(7, 2), sum_type),
+              IsOkAndHolds(false));
+}
+
+TEST(InterpValueHelpersTest, PackedEqualityUsesAllSingletonTagBits) {
+  const Span span = Span::Fake();
+  FileTable file_table;
+  Module module("test", /*fs_path=*/std::nullopt, file_table);
+  auto* u8 = module.Make<BuiltinTypeAnnotation>(
+      span, BuiltinType::kU8,
+      module.GetOrCreateBuiltinNameDef(BuiltinType::kU8));
+  auto* byte = module.Make<SumVariant>(
+      span, module.Make<NameDef>(span, "Byte", nullptr),
+      module.Make<TupleTypeAnnotation>(span, std::vector<TypeAnnotation*>{u8}));
+  auto* def = module.Make<SumDef>(
+      span, module.Make<NameDef>(span, "Singleton", nullptr),
+      std::vector<ParametricBinding*>{}, std::vector<SumVariant*>{byte},
+      /*is_public=*/false);
+  def->name_def()->set_definer(def);
+  std::vector<std::unique_ptr<Type>> members;
+  members.push_back(BitsType::MakeU8());
+  std::vector<SumTypeVariant> variants;
+  variants.push_back(SumTypeVariant::MakeTuple(*byte, std::move(members)));
+  const SumType implicit(*def, std::move(variants));
+  std::vector<SumTypeVariant> tagged_variants;
+  tagged_variants.push_back(implicit.variants().front().Clone());
+  const SumType tagged(*def, std::move(tagged_variants), TypeDim::CreateU32(65),
+                       {InterpValue::MakeSBits(65, -1)});
+  auto packed = [](const Bits& tag, int64_t value) {
+    return internal::CreateEncodedSumTuple(InterpValue::MakeUnsigned(tag),
+                                           InterpValue::MakeU8(value));
+  };
+  EXPECT_THAT(
+      SemanticValuesEqual(packed(Bits(0), 1), packed(Bits(0), 2), implicit),
+      IsOkAndHolds(false));
+  // The declared signed -1 and this undeclared code differ only in bit 64.
+  const Bits declared = Bits::AllOnes(65);
+  const Bits unknown = declared.UpdateWithSet(64, false);
+  EXPECT_THAT(
+      SemanticValuesEqual(packed(declared, 1), packed(declared, 2), tagged),
+      IsOkAndHolds(false));
+  EXPECT_THAT(
+      SemanticValuesEqual(packed(unknown, 1), packed(unknown, 2), tagged),
+      IsOkAndHolds(true));
+  EXPECT_THAT(
+      SemanticValuesEqual(packed(unknown, 1), packed(declared, 1), tagged),
+      IsOkAndHolds(false));
 }
 
 TEST(InterpValueHelpersTest, IndexedPackedSumEncodesNestedPayloadOrder) {
@@ -1068,6 +1119,10 @@ TEST(InterpValueHelpersTest, MatchObservationPreservesUnobservedNestedTag) {
        InterpValue::MakeTuple({InterpValue::MakeUBits(18, 0x1005a)})});
   for (int i = 0; i < 2; ++i) {
     EXPECT_THAT(observation.EqualsConstant(valid_outer, outer, outer_type, {}),
+                IsOkAndHolds(false));
+    EXPECT_THAT(observation.EqualsConstant(outer, outer, outer_type, {}),
+                IsOkAndHolds(true));
+    EXPECT_THAT(observation.GetSumPayloadValues(inner_type, first->at(0), {0}),
                 StatusIs(absl::StatusCode::kNotFound, HasSubstr("No variant")));
   }
   EXPECT_THAT(*first, testing::ElementsAre(invalid_inner));
@@ -1103,9 +1158,12 @@ TEST(InterpValueHelpersTest, PackedEqualityIgnoresOnlyInactiveBits) {
       internal::PackedValuesEqual(packed(0, 0), packed(0, 0x3ff5a), outer_type),
       IsOkAndHolds(true));
   EXPECT_THAT(internal::PackedValuesEqual(packed(0, 0), malformed, outer_type),
-              StatusIs(absl::StatusCode::kNotFound, HasSubstr("No variant")));
+              IsOkAndHolds(false));
   EXPECT_THAT(internal::PackedValuesEqual(malformed, byte, outer_type),
-              StatusIs(absl::StatusCode::kNotFound, HasSubstr("No variant")));
+              IsOkAndHolds(false));
+  EXPECT_THAT(
+      internal::PackedValuesEqual(malformed, packed(1, 0x30001), outer_type),
+      IsOkAndHolds(true));
 
   internal::MatchValueObservation observation;
   XLS_ASSERT_OK_AND_ASSIGN(
@@ -1118,7 +1176,7 @@ TEST(InterpValueHelpersTest, PackedEqualityIgnoresOnlyInactiveBits) {
               IsOkAndHolds(false));
   EXPECT_THAT(
       observation.EqualsConstant(malformed, padded_byte, outer_type, {}),
-      StatusIs(absl::StatusCode::kNotFound, HasSubstr("No variant")));
+      IsOkAndHolds(false));
   EXPECT_THAT(observation.GetSumPayloadValues(outer_type, padded_byte, {}),
               IsOkAndHolds(first));
 }
@@ -1132,10 +1190,11 @@ TEST(InterpValueHelpersTest, PackedEqualityChecksBothCompleteAggregates) {
   members.push_back(std::make_unique<ArrayType>(sum_type.CloneToUnique(),
                                                 TypeDim::CreateU32(1)));
   const TupleType type(std::move(members));
-  auto aggregate = [](int64_t prefix, int64_t sum_tag, int64_t payload = 0) {
-    InterpValue sum = InterpValue::MakeTuple(
-        {InterpValue::MakeUBits(2, sum_tag),
-         InterpValue::MakeTuple({InterpValue::MakeUBits(16, payload)})});
+  auto aggregate = [](int64_t prefix, int64_t sum_tag, int64_t payload = 0,
+                      int64_t slot_width = 16) {
+    InterpValue sum = internal::CreateEncodedSumTuple(
+        InterpValue::MakeUBits(2, sum_tag),
+        InterpValue::MakeUBits(slot_width, payload));
     return InterpValue::MakeTuple(
         {InterpValue::MakeU8(prefix), InterpValue::MakeArray({sum}).value()});
   };
@@ -1152,11 +1211,22 @@ TEST(InterpValueHelpersTest, PackedEqualityChecksBothCompleteAggregates) {
       IsOkAndHolds(false));
   EXPECT_THAT(
       internal::PackedValuesEqual(aggregate(1, 0), aggregate(2, 3), type),
-      StatusIs(absl::StatusCode::kNotFound, HasSubstr("No variant")));
+      IsOkAndHolds(false));
   EXPECT_THAT(
       internal::PackedValuesEqual(aggregate(1, 3), aggregate(2, 0), type),
-      StatusIs(absl::StatusCode::kNotFound, HasSubstr("No variant")));
+      IsOkAndHolds(false));
+  const InterpValue narrow = aggregate(2, 3, 0, /*slot_width=*/15);
+  const auto bad_width = StatusIs(absl::StatusCode::kInvalidArgument,
+                                  HasSubstr("expected a 16-bit payload slot"));
+  EXPECT_THAT(internal::PackedValuesEqual(aggregate(1, 0), narrow, type),
+              bad_width);
+  EXPECT_THAT(internal::PackedValuesEqual(narrow, aggregate(1, 0), type),
+              bad_width);
+}
 
+TEST(InterpValueHelpersTest, PackedEqualityDoesNotValidateEnumMembership) {
+  FileTable file_table;
+  Module module("test", /*fs_path=*/std::nullopt, file_table);
   EnumDef* enum_def = nullptr;
   const SumType enum_sum = MakeEnumPayloadSumType(module, &enum_def);
   const InterpValue invalid_enum = InterpValue::MakeTuple(
@@ -1166,8 +1236,46 @@ TEST(InterpValueHelpersTest, PackedEqualityChecksBothCompleteAggregates) {
       {InterpValue::MakeUBits(1, 1),
        InterpValue::MakeTuple({InterpValue::MakeUBits(2, 2)})});
   EXPECT_THAT(internal::PackedValuesEqual(none, invalid_enum, enum_sum),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("expected a declared member")));
+              IsOkAndHolds(false));
+  const InterpValue vanilla = internal::CreateEncodedSumTuple(
+      InterpValue::MakeUBits(1, 0), InterpValue::MakeUBits(2, 0));
+  EXPECT_THAT(SemanticValuesEqual(invalid_enum, invalid_enum, enum_sum),
+              IsOkAndHolds(true));
+  EXPECT_THAT(SemanticValuesEqual(invalid_enum, vanilla, enum_sum),
+              IsOkAndHolds(false));
+  internal::MatchValueObservation observation;
+  const auto undeclared = StatusIs(absl::StatusCode::kInvalidArgument,
+                                   HasSubstr("expected a declared member"));
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_THAT(observation.EqualsConstant(invalid_enum, invalid_enum,
+                                           *enum_sum.CloneToUnique(), {}),
+                IsOkAndHolds(true));
+    EXPECT_THAT(observation.EqualsConstant(vanilla, invalid_enum, enum_sum, {}),
+                IsOkAndHolds(false));
+    EXPECT_THAT(observation.GetSumPayloadValues(enum_sum, invalid_enum, {}),
+                undeclared);
+  }
+  EXPECT_THAT(internal::ValidatePackedValueMatchesType(invalid_enum, enum_sum),
+              undeclared);
+  EXPECT_THAT(ValidateInterpValueMatchesType(invalid_enum, enum_sum),
+              undeclared);
+
+  const Type& flavor = enum_sum.variants().front().GetMemberType(0);
+  const InterpValue unknown =
+      InterpValue::MakeEnum(UBits(2, 2), /*is_signed=*/false, enum_def);
+  EXPECT_THAT(SemanticValuesEqual(unknown, unknown, flavor),
+              IsOkAndHolds(true));
+  Module other("other", /*fs_path=*/std::nullopt, file_table);
+  EnumDef* other_def = nullptr;
+  MakeEnumPayloadSumType(other, &other_def);
+  for (const InterpValue& malformed :
+       {InterpValue::MakeEnum(UBits(2, 2), /*is_signed=*/false, other_def),
+        InterpValue::MakeEnum(UBits(2, 2), /*is_signed=*/true, enum_def),
+        InterpValue::MakeEnum(UBits(2, 3), /*is_signed=*/false, enum_def)}) {
+    EXPECT_THAT(SemanticValuesEqual(unknown, malformed, flavor),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("does not match enum")));
+  }
 }
 
 TEST(InterpValueHelpersTest, CreatesActiveAndInactiveTokenSumPayloads) {
@@ -1302,6 +1410,9 @@ TEST(InterpValueHelpersTest,
   XLS_ASSERT_OK_AND_ASSIGN(
       InterpValue zero,
       internal::CreateInternalPlaceholderValueFromType(empty_type));
+  EXPECT_THAT(SemanticValuesEqual(zero, zero, empty_type), IsOkAndHolds(true));
+  EXPECT_THAT(ValidateInterpValueMatchesType(zero, empty_type),
+              StatusIs(absl::StatusCode::kNotFound));
   EXPECT_TRUE(InterpValue::MakeTuple(
                   {InterpValue::MakeUBits(0, 0),
                    InterpValue::MakeTuple({InterpValue::MakeUBits(0, 0)})})
@@ -2037,7 +2148,7 @@ TEST(InterpValueHelpersTest, SumFormatsKeepNumericEnumDefaultRendering) {
   }
 }
 
-// Verifies: Owned payloads survive matchee destruction and ancestor validation.
+// Verifies: Owned payloads survive matchee destruction and ancestor comparison.
 // Catches: Invalidated references, Type-pointer keys, or distinct-path
 // aliasing.
 TEST(InterpValueHelpersTest, MatchObservationOwnsPayloadsAtStructuralPaths) {
@@ -2084,32 +2195,38 @@ TEST(InterpValueHelpersTest, MatchObservationOwnsPayloadsAtStructuralPaths) {
   EXPECT_THAT(*first_payload, ::testing::ElementsAre(InterpValue::MakeU8(42)));
 }
 
-// Negative test: Failed aggregate validation must return its error again.
-TEST(InterpValueHelpersTest, MatchObservationDoesNotRetainFailedValidation) {
+TEST(InterpValueHelpersTest, MatchObservationChecksShapeAfterEarlyMismatch) {
   FileTable file_table;
   Module module("test", /*fs_path=*/std::nullopt, file_table);
   SumType type = MakeMixedPayloadSumType(module);
   XLS_ASSERT_OK_AND_ASSIGN(InterpValue none, CreateSumValue(type, "None", {}));
   const InterpValue malformed = internal::CreateEncodedSumTuple(
       InterpValue::MakeUBits(2, 3), InterpValue::MakeUBits(16, 0));
+  const InterpValue short_slot = internal::CreateEncodedSumTuple(
+      InterpValue::MakeUBits(2, 3), InterpValue::MakeUBits(15, 0));
   std::vector<std::unique_ptr<Type>> members;
   members.push_back(BitsType::MakeU1());
   members.push_back(type.CloneToUnique());
   const TupleType tuple_type(std::move(members));
   const InterpValue value =
       InterpValue::MakeTuple({InterpValue::MakeBool(false), malformed});
+  const InterpValue wrong_shape =
+      InterpValue::MakeTuple({InterpValue::MakeBool(false), short_slot});
   internal::MatchValueObservation observation;
+  internal::MatchValueObservation wrong_shape_observation;
   for (bool first : {false, true}) {
     const InterpValue constant =
         InterpValue::MakeTuple({InterpValue::MakeBool(first), none});
     EXPECT_THAT(observation.EqualsConstant(constant, value, tuple_type, {}),
-                StatusIs(absl::StatusCode::kNotFound,
-                         HasSubstr("No variant with tag bits")));
+                IsOkAndHolds(false));
+    EXPECT_THAT(wrong_shape_observation.EqualsConstant(constant, wrong_shape,
+                                                       tuple_type, {}),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("expected a 16-bit payload slot")));
   }
 }
 
-// Negative test: Invalid constants error before invalid or cached scrutinees.
-TEST(InterpValueHelpersTest, MatchObservationValidatesConstantFirst) {
+TEST(InterpValueHelpersTest, MatchObservationChecksBothOperandShapes) {
   FileTable file_table;
   Module module("test", /*fs_path=*/std::nullopt, file_table);
   SumType type = MakeMixedPayloadSumType(module);
@@ -2118,18 +2235,18 @@ TEST(InterpValueHelpersTest, MatchObservationValidatesConstantFirst) {
       InterpValue::MakeUBits(2, 3), InterpValue::MakeUBits(16, 0));
   const InterpValue bad_scrutinee = internal::CreateEncodedSumTuple(
       InterpValue::MakeUBits(3, 0), InterpValue::MakeUBits(16, 0));
-  // Source constants cannot construct malformed sums. Supply them directly at
-  // the shared typed comparison boundary to verify operand error precedence.
   internal::MatchValueObservation observation;
   EXPECT_THAT(observation.EqualsConstant(none, none, type, {0}),
               IsOkAndHolds(true));
   EXPECT_THAT(observation.EqualsConstant(bad_constant, none, type, {0}),
-              StatusIs(absl::StatusCode::kNotFound,
-                       HasSubstr("No variant with tag bits")));
+              IsOkAndHolds(false));
+  EXPECT_THAT(observation.EqualsConstant(bad_scrutinee, none, type, {0}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("expected a 2-bit tag")));
   EXPECT_THAT(
       observation.EqualsConstant(bad_constant, bad_scrutinee, type, {1}),
-      StatusIs(absl::StatusCode::kNotFound,
-               HasSubstr("No variant with tag bits")));
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("expected a 2-bit tag")));
   EXPECT_THAT(observation.EqualsConstant(none, bad_scrutinee, type, {1}),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("expected a 2-bit tag")));
@@ -2340,6 +2457,80 @@ TEST(InterpValueHelpersTest, SignConvertValuePreservesMalformedSumShape) {
 
   EXPECT_THAT(SignConvertValue(sum_type, malformed),
               IsOkAndHolds(Eq(malformed)));
+}
+
+TEST(InterpValueHelpersTest, SignConvertValueRestoresNestedStructMembers) {
+  const Span span = Span::Fake();
+  FileTable file_table;
+  Module module("test", /*fs_path=*/std::nullopt, file_table);
+  SumDef* sum_def = nullptr;
+  const SumType sum = MakeMixedPayloadSumType(module, &sum_def);
+  auto* child = module.Make<TypeRefTypeAnnotation>(
+      span, module.Make<TypeRef>(span, sum_def), std::vector<ExprOrType>{});
+  auto* s8 = module.Make<BuiltinTypeAnnotation>(
+      span, BuiltinType::kS8,
+      module.GetOrCreateBuiltinNameDef(BuiltinType::kS8));
+  auto* box = module.Make<StructDef>(
+      span, module.Make<NameDef>(span, "Box", nullptr),
+      std::vector<ParametricBinding*>{},
+      std::vector<StructMemberNode*>{
+          module.Make<StructMemberNode>(
+              span, module.Make<NameDef>(span, "child", nullptr), span, child),
+          module.Make<StructMemberNode>(
+              span, module.Make<NameDef>(span, "delta", nullptr), span, s8)},
+      /*is_public=*/false);
+  box->name_def()->set_definer(box);
+  std::vector<std::unique_ptr<Type>> members;
+  members.push_back(sum.CloneToUnique());
+  members.push_back(std::make_unique<ArrayType>(
+      std::make_unique<BitsConstructorType>(TypeDim::CreateBool(true)),
+      TypeDim::CreateU32(8)));
+  EnumDef* flavor_def = nullptr;
+  const SumType choice = MakeEnumPayloadSumType(module, &flavor_def);
+  auto type = TupleType::Create2(
+      choice.variants().front().GetMemberType(0).CloneToUnique(),
+      std::make_unique<ArrayType>(
+          std::make_unique<StructType>(std::move(members), *box),
+          TypeDim::CreateU32(1)));
+  const InterpValue image = internal::CreateEncodedSumTuple(
+      InterpValue::MakeUBits(2, 3), InterpValue::MakeUBits(16, 0xbeef));
+  const InterpValue delta = InterpValue::MakeU8(0xff);
+  auto input = [](const InterpValue& element) {
+    return InterpValue::MakeTuple({InterpValue::MakeUBits(2, 1),
+                                   InterpValue::MakeArray({element}).value()});
+  };
+  XLS_ASSERT_OK_AND_ASSIGN(
+      InterpValue converted,
+      SignConvertValue(*type, input(InterpValue::MakeTuple({image, delta}))));
+  const auto& values = converted.GetValuesOrDie();
+  ASSERT_TRUE(values.at(0).IsEnum());
+  EXPECT_EQ(values.at(0).GetEnumData()->def, flavor_def);
+  EXPECT_EQ(values.at(0).GetBitsOrDie(), UBits(1, 2));
+  const auto& fields = values.at(1).GetValuesOrDie().at(0).GetValuesOrDie();
+  EXPECT_EQ(fields.at(0), image);
+  EXPECT_TRUE(fields.at(1).IsSigned());
+  EXPECT_THAT(fields.at(1).GetBitValueViaSign(), IsOkAndHolds(-1));
+
+  for (const InterpValue& bad_box :
+       {delta, InterpValue::MakeTuple({image}),
+        InterpValue::MakeTuple({image, delta, delta})}) {
+    EXPECT_THAT(SignConvertValue(*type, input(bad_box)),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
+}
+
+TEST(InterpValueHelpersTest, SignConvertValueChecksNestedTupleArity) {
+  auto pair = TupleType::Create2(BitsType::MakeU8(), BitsType::MakeU8());
+  const ArrayType type(std::move(pair), TypeDim::CreateU32(1));
+  const InterpValue byte = InterpValue::MakeU8(1);
+  for (const InterpValue& bad_pair :
+       {byte, InterpValue::MakeTuple({byte}),
+        InterpValue::MakeTuple({byte, byte, byte})}) {
+    XLS_ASSERT_OK_AND_ASSIGN(InterpValue array,
+                             InterpValue::MakeArray({bad_pair}));
+    ASSERT_THAT(SignConvertValue(type, array),
+                StatusIs(absl::StatusCode::kInvalidArgument));
+  }
 }
 
 TEST(InterpValueHelpersTest, CreateSumValueRejectsActiveNonMemberEnumPayload) {

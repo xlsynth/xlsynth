@@ -305,8 +305,15 @@ class EqualityBuilder {
           cases.push_back(All(equal));
           return absl::OkStatus();
         }));
-    BValue payload_equal = cases.back();
-    for (int64_t i = sum.variant_count() - 2; i >= 0; --i) {
+    XLS_ASSIGN_OR_RETURN(int64_t tag_width, encoding.tag_bit_count());
+    if (tag_width == 0) {
+      XLS_RET_CHECK_EQ(cases.size(), 1);
+      return cases.front();
+    }
+    // An undeclared tag has no active payload. Even a single constructor
+    // needs a tag test when its tag has a nonzero width.
+    BValue payload_equal = builder_.Literal(UBits(1, 1), loc_);
+    for (int64_t i = sum.variant_count() - 1; i >= 0; --i) {
       XLS_ASSIGN_OR_RETURN(BValue tag,
                            BuildPackedSumDiscriminant(builder_, sum, i, loc_));
       payload_equal =

@@ -39,6 +39,7 @@
 #include "xls/common/status/ret_check.h"
 #include "xls/common/status/status_macros.h"
 #include "xls/common/visitor.h"
+#include "xls/dslx/frontend/aggregate_construction.h"
 #include "xls/dslx/frontend/ast.h"
 #include "xls/dslx/frontend/ast_node_visitor_with_default.h"
 #include "xls/dslx/frontend/builtins_metadata.h"
@@ -220,6 +221,26 @@ bool IsConstantPatternReference(const NameRef& ref) {
   return binding != nullptr && binding->is_const();
 }
 
+PatternBindings::PatternBindings(const PatternTree& pattern) {
+  for (const NameDef* name_def : GetPatternNameDefs(pattern)) {
+    bound_.emplace(name_def, false);
+  }
+}
+
+std::optional<PatternBinding> PatternBindings::Visit(const AstNode* node) {
+  if (const auto* ref = dynamic_cast<const NameRef*>(node)) {
+    node = ToAstNode(ref->name_def());
+  }
+  auto it = bound_.find(dynamic_cast<const NameDef*>(node));
+  if (it == bound_.end()) {
+    return std::nullopt;
+  } else {
+    const bool is_binding = !it->second;
+    it->second = true;
+    return PatternBinding{it->first, is_binding};
+  }
+}
+
 absl::Status ForEachSumPayloadSubpattern(
     const SumVariantPayloadPattern& pattern, const SumVariant& variant,
     absl::FunctionRef<absl::Status(const PatternTree&, int64_t)> visit) {
@@ -232,11 +253,24 @@ absl::Status ForEachSumPayloadSubpattern(
   } else {
     const auto& fields = std::get<StructPattern*>(pattern.payload())->fields();
     XLS_RET_CHECK_EQ(fields.size(), variant.payload_member_count());
+    // A unit variant accepts an empty pattern such as End {} but has no
+    // named field list to look up.
+    if (fields.empty()) {
+      return absl::OkStatus();
+    }
+    std::vector<std::string_view> names;
+    names.reserve(fields.size());
     for (const auto& [name, subpattern] : fields) {
-      std::optional<int64_t> index =
-          variant.named_fields().GetMemberIndex(name);
-      XLS_RET_CHECK(index.has_value());
-      XLS_RETURN_IF_ERROR(visit(subpattern, *index));
+      names.push_back(name);
+    }
+    NamedFieldBindingResult binding =
+        BindNamedFields(variant.named_fields(), names);
+    const auto* slots = std::get_if<NamedFieldCorrespondence>(&binding);
+    XLS_RET_CHECK(slots != nullptr);
+    for (int64_t i = 0; i < slots->size(); ++i) {
+      const std::optional<int64_t> source_index = (*slots)[i];
+      XLS_RET_CHECK(source_index.has_value());
+      XLS_RETURN_IF_ERROR(visit(fields[*source_index].second, i));
     }
   }
   return absl::OkStatus();
@@ -740,6 +774,17 @@ absl::StatusOr<std::vector<const AstNode*>> CollectUnder(const AstNode* root,
     result.push_back(n);
   }
   return result;
+}
+
+absl::StatusOr<FreeVariables> CollectFreeVariables(const AstNode* root) {
+  // Use the same expression-only traversal as GetFreeVariablesByLambda.
+  NameDefFinder local_defs(/*want_types=*/false);
+  XLS_RETURN_IF_ERROR(root->Accept(&local_defs));
+  return GetFreeVariablesByLambda(root, [&](const NameRef& ref) {
+    const auto def = ref.name_def();
+    const auto* name = std::get_if<const NameDef*>(&def);
+    return name != nullptr && !local_defs.name_defs().contains(*name);
+  });
 }
 
 absl::StatusOr<std::vector<std::pair<const NameRef*, const NameDef*>>>

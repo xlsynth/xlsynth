@@ -47,6 +47,7 @@
 #include "xls/dslx/import_data.h"
 #include "xls/dslx/interp_value.h"
 #include "xls/dslx/type_system/parametric_env.h"
+#include "xls/dslx/type_system/type.h"
 #include "xls/dslx/type_system/type_info.h"
 #include "xls/dslx/value_format_descriptor.h"
 #include "xls/ir/evaluator_result.pb.h"
@@ -402,20 +403,13 @@ class BytecodeInterpreter {
   // runtime execution.
   absl::Status RunBuiltinMap(const Bytecode& bytecode);
 
-  // Observes constructor patterns and constants; bindings and wildcards only
-  // transport their matched value. The bytecode supplies failure source
-  // context. The path identifies a tuple/payload position in the fixed
-  // scrutinee.
+  // The path identifies a position in the fixed scrutinee. Once a constructor
+  // matches, payload_type identifies the exposed field so a reached binding or
+  // ordinary value test can check its enum members.
   absl::StatusOr<bool> MatchArmEqualsInterpValue(
       const Bytecode& bytecode, Frame* frame,
       const Bytecode::MatchArmItem& item, const InterpValue& value,
-      std::vector<int64_t>& path);
-
-  // Reuses successful shallow observations in the active match. Payloads remain
-  // valid until kEndMatch; failures keep the observing bytecode's source span.
-  absl::StatusOr<const std::vector<InterpValue>*> GetMatchSumPayloadValues(
-      const Bytecode& bytecode, Frame* frame, const SumType& sum_type,
-      const InterpValue& value, const std::vector<int64_t>& path);
+      std::vector<int64_t>& path, absl::optional_ref<const Type> payload_type);
 
   absl::StatusOr<InterpValue> Pop() { return stack_.Pop(); }
 

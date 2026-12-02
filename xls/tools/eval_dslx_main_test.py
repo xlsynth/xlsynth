@@ -49,6 +49,34 @@ fn main(x: (Packet, token)) -> (Inner, Flavor, s8) {
 }
 """
 
+_GENERIC_COMPARISON = """
+#![feature(generics)]
+enum Inner: u2 { Byte(u8) = 0, End = 1 }
+fn compare<T: type>(x: T, y: T) -> (bool, bool, T, T) {
+  (x == y, x != y, x, y)
+}
+fn main(p: u8, q: u8, a: Inner, b: Inner)
+    -> ((bool, bool, u8, u8), (bool, bool, Inner, Inner)) {
+  (compare(p, q), compare(a, b))
+}
+"""
+
+_COMPARE_ENUM_AND_SUM = """
+enum Flavor: u2 { Plain = 0, Rich = 1 }
+enum Inner: u2 { Byte(u8) = 0, End = 1 }
+fn main(a: (Flavor, Inner), b: (Flavor, Inner)) -> (bool, bool) {
+  (a == b, a != b)
+}
+"""
+
+_COMPARE_PROJECTED_SUMS = """
+enum Inner: u2 { Byte(u8) = 0, End = 1 }
+fn main(x: ((token, Inner), (token, Inner))) -> (bool, bool) {
+  let ((_, a), (_, b)) = x;
+  (a == b, a != b)
+}
+"""
+
 
 class EvalDslxMainTest(parameterized.TestCase):
 
@@ -112,6 +140,68 @@ class EvalDslxMainTest(parameterized.TestCase):
     )
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertEqual(result.stdout.strip(), 'Result: s8:-1')
+
+  @parameterized.named_parameters(
+      ('different_bytes', 0, 0, False),
+      ('different_end_padding', 1, 1, True),
+      ('same_invalid_tag', 3, 3, True),
+      ('different_invalid_tags', 2, 3, False),
+  )
+  def test_generic_bits_and_sum_comparisons(self, left_tag, right_tag, equal):
+    result = self._eval(
+        _GENERIC_COMPARISON,
+        f'bits[8]:1; bits[8]:2; (bits[2]:{left_tag}, (bits[8]:1));'
+        f' (bits[2]:{right_tag}, (bits[8]:2))',
+    )
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(
+        result.stdout.strip(),
+        'Result: ((u1:0, u1:1, u8:1, u8:2),'
+        f' (u1:{int(equal)}, u1:{int(not equal)},'
+        f' (u2:{left_tag}, (u8:1)), (u2:{right_tag}, (u8:2))))',
+    )
+
+  @parameterized.named_parameters(
+      ('same_flavor', 0, 3, True),
+      ('different_flavors', 1, 3, False),
+      ('valid_end', 0, 1, True),
+  )
+  def test_tuple_equality_with_enum_and_sum(self, flavor, tag, equal):
+    result = self._eval(
+        _COMPARE_ENUM_AND_SUM,
+        f'(bits[2]:0, (bits[2]:{tag}, (bits[8]:1)));'
+        f' (bits[2]:{flavor}, (bits[2]:{tag}, (bits[8]:2)))',
+    )
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(
+        result.stdout.strip(), f'Result: (u1:{int(equal)}, u1:{int(not equal)})'
+    )
+
+  def test_token_identity(self):
+    result = self._eval('fn main(t: token) -> token { t }', 'token')
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertStartsWith(result.stdout, 'Result: token:')
+
+  def test_compares_only_sums_projected_from_tuples_with_tokens(self):
+    result = self._eval(
+        _COMPARE_PROJECTED_SUMS,
+        '((token, (bits[2]:3, (bits[8]:1))),'
+        ' (token, (bits[2]:3, (bits[8]:2))))',
+    )
+    self.assertEqual(result.returncode, 0, result.stderr)
+    self.assertEqual(result.stdout.strip(), 'Result: (u1:1, u1:0)')
+
+  @parameterized.named_parameters(
+      ('short', '(token)', 1),
+      ('long', '(token, (bits[2]:3, (bits[8]:1)), bits[8]:0)', 3),
+  )
+  def test_rejects_wrong_nested_tuple_arity(self, first, count):
+    result = self._eval(
+        _COMPARE_PROJECTED_SUMS, f'({first}, (token, (bits[2]:3, (bits[8]:2))))'
+    )
+    self.assertEqual(result.returncode, 1, result.stderr)
+    self.assertIn('INVALID_ARGUMENT', result.stderr)
+    self.assertIn(f'expected 2 elements; got {count}', result.stderr)
 
   @parameterized.named_parameters(
       ('signed_payload', '0x180', 's8:-64'),

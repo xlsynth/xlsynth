@@ -14,7 +14,6 @@
 
 #include "xls/dslx/bytecode/bytecode_emitter.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -153,9 +152,8 @@ bool IsClosedConstructorPattern(const SumVariantPayloadPattern& pattern) {
   return true;
 }
 
-// Lower the value of a named sum constant to the same tag and payload tests
-// as a written constructor pattern. Descend through aggregates in its payload
-// when they themselves contain sums, whose inactive padding must be ignored.
+// A closed constant performs the same ordered tests as a written constructor.
+// Even a tuple without sums can skip a later enum check on an earlier miss.
 absl::StatusOr<Bytecode::MatchArmItem> MakeClosedPattern(
     const InterpValue& value, const Type& type) {
   if (type.IsSum()) {
@@ -165,33 +163,30 @@ absl::StatusOr<Bytecode::MatchArmItem> MakeClosedPattern(
                                            encoded.tag.GetBitsOrDie()));
     XLS_ASSIGN_OR_RETURN(std::vector<InterpValue> payload,
                          GetSumPayloadValues(sum, value));
-    std::vector<Bytecode::SumPayloadPatternItem> members;
+    std::vector<Bytecode::MatchArmItem> members;
+    members.reserve(payload.size());
     for (int64_t i = 0; i < payload.size(); ++i) {
       XLS_ASSIGN_OR_RETURN(
           auto member,
           MakeClosedPattern(payload[i], variant.variant->GetMemberType(i)));
-      members.push_back({i, std::move(member)});
+      members.push_back(std::move(member));
     }
     return Bytecode::MatchArmItem::MakeSum(&sum, variant.variant_index,
                                            std::move(members));
   }
-  if (!TypeContainsSemanticSum(type)) {
+  if (!type.IsTuple() && !type.IsStruct() &&
+      (!type.IsArray() || IsBitsLike(type))) {
     return Bytecode::MatchArmItem::MakeInterpValue(value);
   }
   XLS_ASSIGN_OR_RETURN(const std::vector<InterpValue>* values,
                        value.GetValues());
   std::vector<Bytecode::MatchArmItem> members;
+  members.reserve(values->size());
   for (int64_t i = 0; i < values->size(); ++i) {
-    const Type* member_type;
-    if (type.IsArray()) {
-      member_type = &type.AsArray().element_type();
-    } else if (type.IsTuple()) {
-      member_type = &type.AsTuple().GetMemberType(i);
-    } else {
-      member_type = &type.AsStruct().GetMemberType(i);
-    }
+    const Type& member_type =
+        Bytecode::MatchArmItem::GetAggregateMemberType(type, i);
     XLS_ASSIGN_OR_RETURN(auto member,
-                         MakeClosedPattern(values->at(i), *member_type));
+                         MakeClosedPattern(values->at(i), member_type));
     members.push_back(std::move(member));
   }
   return Bytecode::MatchArmItem::MakeTuple(std::move(members));
@@ -337,14 +332,10 @@ BytecodeEmitter::EmitExpression(
                           caller_bindings,
                           /*channel_instance_allocator=*/std::nullopt, options);
 
-  std::vector<std::pair<const NameRef*, const NameDef*>> references;
-  XLS_ASSIGN_OR_RETURN(references, CollectReferencedUnder(expr));
-  absl::flat_hash_map<std::string, const NameDef*> identifier_to_name_def;
-  for (const auto& [_, name_def] : references) {
-    identifier_to_name_def[name_def->identifier()] = name_def;
-  }
-
-  for (const auto& [identifier, name_def] : identifier_to_name_def) {
+  XLS_ASSIGN_OR_RETURN(FreeVariables freevars, CollectFreeVariables(expr));
+  for (const auto& [identifier, refs] : freevars.values()) {
+    const NameDef* name_def =
+        std::get<const NameDef*>(refs.front()->name_def());
     AstNode* definer = name_def->definer();
     if (dynamic_cast<Function*>(definer) != nullptr ||
         dynamic_cast<Import*>(definer) != nullptr) {
@@ -1474,12 +1465,12 @@ absl::Status BytecodeEmitter::HandleInvocation(const Invocation* node) {
 absl::StatusOr<Bytecode::MatchArmItem>
 BytecodeEmitter::HandleSumVariantPayloadPattern(
     const SumVariantPayloadPattern* pattern, const SumType& sum_type,
-    bool in_closed_constructor) {
+    PatternBindings& bindings, bool in_closed_constructor) {
   const SumTypeEncoding encoding(sum_type);
   XLS_ASSIGN_OR_RETURN(SumTypeEncoding::VariantInfo variant,
                        encoding.GetVariant(pattern->constructor_ref()->attr()));
 
-  std::vector<Bytecode::SumPayloadPatternItem> payload_items;
+  std::vector<Bytecode::MatchArmItem> payload_items;
   payload_items.reserve(variant.payload_size());
   const bool closed =
       in_closed_constructor || IsClosedConstructorPattern(*pattern);
@@ -1487,32 +1478,38 @@ BytecodeEmitter::HandleSumVariantPayloadPattern(
       *pattern, variant.variant->variant(),
       [&](const PatternTree& subpattern, int64_t member_index) -> absl::Status {
         const Type& type = variant.variant->GetMemberType(member_index);
-        XLS_ASSIGN_OR_RETURN(Bytecode::MatchArmItem item,
-                             HandlePatternExpr(subpattern, &type, closed));
-        payload_items.push_back({member_index, std::move(item)});
+        XLS_ASSIGN_OR_RETURN(
+            Bytecode::MatchArmItem item,
+            HandlePatternExpr(subpattern, &type, bindings, closed));
+        payload_items.push_back(std::move(item));
         return absl::OkStatus();
       }));
 
-  // A fully specified value has one observation order, even when its named
-  // fields are spelled in a different order. Other patterns evaluate in
-  // written order so each binding is available to later references.
-  if (closed && std::holds_alternative<StructPattern*>(pattern->payload())) {
-    std::sort(payload_items.begin(), payload_items.end(),
-              [](const auto& a, const auto& b) {
-                return a.member_index < b.member_index;
-              });
-  }
   return Bytecode::MatchArmItem::MakeSum(
       &sum_type, variant.variant_index, std::move(payload_items));
 }
 
 absl::StatusOr<Bytecode::MatchArmItem> BytecodeEmitter::HandlePatternExpr(
-    const PatternTree& pattern, const Type* type, bool in_closed_constructor) {
+    const PatternTree& pattern, const Type* type, PatternBindings& bindings,
+    bool in_closed_constructor) {
   const Type* value_type =
       type != nullptr && TypeContainsSemanticSum(*type) ? type : nullptr;
   const bool match_closed_value =
-      value_type != nullptr && (in_closed_constructor || type->IsSum());
+      type != nullptr && (in_closed_constructor || type->IsSum());
   if (!std::holds_alternative<TuplePattern*>(pattern)) {
+    // Matching named fields in declaration order can visit a NameRef before
+    // its lexical NameDef.
+    if (auto binding = bindings.Visit(ToAstNode(pattern))) {
+      if (binding->is_binding) {
+        int64_t slot = next_slotno_++;
+        namedef_to_slot_[binding->name_def] = slot;
+        return Bytecode::MatchArmItem::MakeStore(Bytecode::SlotIndex(slot));
+      } else {
+        return Bytecode::MatchArmItem::MakeLoad(
+            Bytecode::SlotIndex(namedef_to_slot_.at(binding->name_def)),
+            value_type);
+      }
+    }
     return absl::visit(
         Visitor{
             [&](NameRef* n) -> absl::StatusOr<Bytecode::MatchArmItem> {
@@ -1580,11 +1577,8 @@ absl::StatusOr<Bytecode::MatchArmItem> BytecodeEmitter::HandlePatternExpr(
                                                                value_type);
               }
             },
-            [&](NameDef* n) -> absl::StatusOr<Bytecode::MatchArmItem> {
-              int64_t slot_index = next_slotno_++;
-              namedef_to_slot_[n] = slot_index;
-              return Bytecode::MatchArmItem::MakeStore(
-                  Bytecode::SlotIndex(slot_index));
+            [](NameDef*) -> absl::StatusOr<Bytecode::MatchArmItem> {
+              return absl::InternalError("Missing local pattern binding");
             },
             [&](WildcardPattern* n) -> absl::StatusOr<Bytecode::MatchArmItem> {
               return Bytecode::MatchArmItem::MakeWildcard();
@@ -1609,8 +1603,9 @@ absl::StatusOr<Bytecode::MatchArmItem> BytecodeEmitter::HandlePatternExpr(
               XLS_RET_CHECK(sum_type != nullptr)
                   << "Constructor pattern expected sum type; got: "
                   << (type == nullptr ? "<null>" : type->ToString());
-              return HandleSumVariantPayloadPattern(
-                  constructor_pattern, *sum_type, in_closed_constructor);
+              return HandleSumVariantPayloadPattern(constructor_pattern,
+                                                    *sum_type, bindings,
+                                                    in_closed_constructor);
             },
             [&](RestOfTuple* n) -> absl::StatusOr<Bytecode::MatchArmItem> {
               return Bytecode::MatchArmItem::MakeRestOfTuple();
@@ -1659,10 +1654,10 @@ absl::StatusOr<Bytecode::MatchArmItem> BytecodeEmitter::HandlePatternExpr(
     }
 
     const Type& subtype = tuple_type->GetMemberType(tuple_index);
-    XLS_ASSIGN_OR_RETURN(
-        Bytecode::MatchArmItem element,
-        HandlePatternExpr(subpattern, &subtype, in_closed_constructor));
-    elements.push_back(element);
+    XLS_ASSIGN_OR_RETURN(Bytecode::MatchArmItem element,
+                         HandlePatternExpr(subpattern, &subtype, bindings,
+                                           in_closed_constructor));
+    elements.push_back(std::move(element));
     tuple_index++;
   }
   return Bytecode::MatchArmItem::MakeTuple(std::move(elements));
@@ -2203,10 +2198,11 @@ absl::Status BytecodeEmitter::HandleMatch(const Match* node) {
     std::vector<size_t> jumps_to_body;
     for (size_t i = 0; i < patterns.size(); ++i) {
       const PatternTree& pattern = patterns[i];
+      PatternBindings bindings(pattern);
       Add(Bytecode::MakeDup(node->matched()->span()));
       XLS_ASSIGN_OR_RETURN(Bytecode::MatchArmItem arm_item,
-                           HandlePatternExpr(pattern, type.value()));
-      Add(Bytecode::MakeMatchArm(GetPatternSpan(pattern), arm_item));
+                           HandlePatternExpr(pattern, type.value(), bindings));
+      Add(Bytecode::MakeMatchArm(GetPatternSpan(pattern), std::move(arm_item)));
       // A successful alternative skips every remaining test in the arm.
       if (i + 1 < patterns.size()) {
         jumps_to_body.push_back(bytecode_.size());

@@ -38,6 +38,7 @@
 #include "xls/dslx/conversion_record.h"
 #include "xls/dslx/frontend/aggregate_construction.h"
 #include "xls/dslx/frontend/ast.h"
+#include "xls/dslx/frontend/ast_utils.h"
 #include "xls/dslx/frontend/pos.h"
 #include "xls/dslx/frontend/proc_id.h"
 #include "xls/dslx/import_data.h"
@@ -486,20 +487,26 @@ class FunctionConverter {
   // Handles the `cover!()` builtin invocation.
   absl::Status HandleCoverBuiltin(const Invocation* node, BValue condition);
 
-  // Handles an arm of a match expression. A wildcard at the match root retains
-  // the malformed-input fallback policy; nested wildcards do not inspect tags.
+  // Each pattern has its own bindings, shared across all recursive calls.
+  absl::StatusOr<BValue> HandleMatcher(const PatternTree& matcher,
+                                       const BValue& matched_value,
+                                       const Type& matched_type);
+  // A wildcard at the match root retains the malformed-input fallback policy.
+  // Nested wildcards do not inspect tags.
   absl::StatusOr<BValue> HandleMatcher(const PatternTree& matcher,
                                        const BValue& matched_value,
                                        const Type& matched_type,
-                                       bool is_match_root = true);
+                                       PatternBindings& bindings,
+                                       bool is_match_root);
   absl::StatusOr<BValue> HandleSumVariantPayloadPattern(
       const PatternTree& matcher, const SumVariantPayloadPattern* pattern,
-      const BValue& matched_value, const SumType& matched_type);
+      const BValue& matched_value, const SumType& matched_type,
+      PatternBindings& bindings);
   // Projects packed sum payloads on demand. Ignored tuple members remain
   // packed; bound values and observing patterns use the ordinary matcher.
   absl::StatusOr<BValue> HandlePackedSumPayloadMatcher(
-      const PatternTree& matcher, BValue packed_value,
-      const Type& matched_type);
+      const PatternTree& matcher, BValue packed_value, const Type& matched_type,
+      PatternBindings& bindings);
 
   // Makes the specified builtin available to the package.
   absl::StatusOr<BValue> DefMapWithBuiltin(const Invocation* parent_node,

@@ -417,14 +417,14 @@ TEST_F(PackedSumIrTest,
   XLS_ASSERT_OK_AND_ASSIGN(BValue padding, equal(3, 0x85, 3, 5));
   XLS_ASSERT_OK_AND_ASSIGN(BValue active, equal(14, 0x85, 14, 5));
   XLS_ASSERT_OK_AND_ASSIGN(BValue different_tags, equal(3, 5, 4, 5));
-  XLS_ASSERT_OK_AND_ASSIGN(BValue invalid_padding, equal(7, 0x85, 7, 5));
-  XLS_ASSERT_OK_AND_ASSIGN(BValue invalid_active, equal(7, 5, 7, 6));
-  XLS_ASSERT_OK_AND_ASSIGN(
-      Value result, Run(builder_.Tuple({padding, active, different_tags,
-                                        invalid_padding, invalid_active})));
+  XLS_ASSERT_OK_AND_ASSIGN(BValue last_variant, equal(3, 5, 3, 6));
+  XLS_ASSERT_OK_AND_ASSIGN(BValue undeclared, equal(7, 5, 7, 6));
+  XLS_ASSERT_OK_AND_ASSIGN(Value result,
+                           Run(builder_.Tuple({padding, active, different_tags,
+                                               last_variant, undeclared})));
   EXPECT_EQ(result, Value::Tuple({Value::Bool(true), Value::Bool(false),
-                                  Value::Bool(false), Value::Bool(true),
-                                  Value::Bool(false)}));
+                                  Value::Bool(false), Value::Bool(false),
+                                  Value::Bool(true)}));
 }
 
 TEST_F(PackedSumIrTest, ComparesRawTagsForSumWithNoVariants) {

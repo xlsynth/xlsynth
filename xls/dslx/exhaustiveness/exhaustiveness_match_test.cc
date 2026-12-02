@@ -267,6 +267,15 @@ TEST(ExhaustivenessMatchTest, SumStructPayloadRuntimeNamesDoNotProveCoverage) {
   })");
 }
 
+TEST(ExhaustivenessMatchTest, RepeatedNamedFieldDoesNotCoverUnequalPairs) {
+  CheckNonExhaustive(R"(
+enum Pair { Fields { left: bool, right: bool } }
+fn main(x: Pair) -> bool {
+  match x { Pair::Fields { right, left: right } => true }
+}
+)");
+}
+
 TEST(ExhaustivenessMatchTest, MatchRedundantPatternIsRejected) {
   // A pattern fully covered before the match is exhaustive is unreachable.
   constexpr std::string_view kMatch = R"(fn main(t: (bool, bool)) -> u32 {

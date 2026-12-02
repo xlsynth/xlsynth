@@ -14,6 +14,7 @@
 
 #include "xls/fuzzer/sample_runner.h"
 
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -34,6 +35,7 @@
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "xls/common/file/filesystem.h"
 #include "xls/common/file/temp_directory.h"
@@ -48,10 +50,12 @@
 #include "xls/fuzzer/cpp_sample_runner.h"
 #include "xls/fuzzer/sample.h"
 #include "xls/fuzzer/sample.pb.h"
+#include "xls/fuzzer/sample_summary.pb.h"
 #include "xls/ir/bits.h"
 #include "xls/ir/ir_parser.h"
 #include "xls/ir/value.h"
 #include "xls/simulation/check_simulator.h"
+#include "xls/tests/testvector.pb.h"
 #include "xls/tools/eval_utils.h"
 
 namespace xls {
@@ -416,6 +420,150 @@ fn main(x: Choice) -> u16 {
   EXPECT_THAT(absl::StrSplit(absl::StripAsciiWhitespace(ir_results), "\n",
                              absl::SkipEmpty()),
               ElementsAre("bits[16]:0x0", "bits[16]:0x2b", "bits[16]:0x1236"));
+}
+
+// Construct the raw IR image directly so invalid tags and dirty padding reach
+// the runner without passing through a DSLX constructor.
+Value MessageImage(int64_t tag, int64_t payload) {
+  return Value::Tuple(
+      {Value(UBits(tag, 2)), Value::Tuple({Value(UBits(payload, 8))})});
+}
+
+class SemanticSumReplayTest : public SampleRunnerTest,
+                              public ::testing::WithParamInterface<bool> {
+ protected:
+  void CheckReplay(std::string program, SampleOptions options,
+                   testvector::SampleInputsProto inputs,
+                   const std::vector<Value>& expected) {
+    options.set_ir_converter_args({"--top=main"});
+    options.set_use_jit(true);
+    options.set_optimize_ir(true);
+    options.set_codegen(GetParam());
+    options.set_simulate(GetParam());
+    options.set_use_system_verilog(false);
+    SampleRunner runner(GetTempPath());
+    ASSERT_THAT(
+        runner.Run(Sample(std::move(program), options, std::move(inputs))),
+        IsOkAndHolds(CompletedSampleKind::kSuccess));
+
+    // The interpreter and JIT share each IR results file. The runner compares
+    // their outputs in memory, so check that it actually ran both.
+    const fuzzer::SampleTimingProto& timing = runner.timing();
+    EXPECT_TRUE(timing.has_unoptimized_interpret_ir_ns());
+    EXPECT_TRUE(timing.has_unoptimized_jit_ns());
+    EXPECT_TRUE(timing.has_optimized_interpret_ir_ns());
+    EXPECT_TRUE(timing.has_optimized_jit_ns());
+    std::vector<std::string_view> artifacts = {
+        "sample.x.results", "sample.ir.results", "sample.opt.ir.results"};
+    if (options.simulate()) {
+      artifacts.push_back("sample.v.results");
+    }
+    for (std::string_view artifact : artifacts) {
+      SCOPED_TRACE(artifact);
+      std::string path = (GetTempPath() / artifact).string();
+      if (options.IsProcSample()) {
+        const std::string channel = options.lower_to_proc_scoped_channels()
+                                        ? "_result"
+                                        : "sample__result";
+        EXPECT_THAT(
+            ParseChannelValuesFromFile(path),
+            IsOkAndHolds(ElementsAre(::testing::Pair(channel, expected))));
+      } else {
+        EXPECT_THAT(ParseValuesFile(path), IsOkAndHolds(expected));
+      }
+    }
+  }
+
+  void CheckBoxArguments(std::string_view variants);
+  void CheckProcState(bool boxed, bool proc_scoped);
+};
+
+void SemanticSumReplayTest::CheckBoxArguments(std::string_view variants) {
+  std::string program = absl::StrCat("enum Message: u2 { ", variants, " }", R"(
+struct Data { offset: s8 }
+struct Box { child: Message, data: Data }
+
+fn main(left: Box, right: (Box, bool))
+    -> (bool, bool, bool, bool, s8, s8, Box, (Box, bool)) {
+  let (other, _) = right;
+  let pair = (left, true);
+  (left == other, left != other, pair == right, pair != right,
+   left.data.offset >> u32:1, other.data.offset >> u32:1, left, right)
+}
+)");
+
+  testvector::SampleInputsProto inputs;
+  std::vector<Value> expected;
+  struct RightInput {
+    int64_t payload;
+    int64_t offset;
+    bool marker;
+  };
+  constexpr RightInput kRightInputs[] = {
+      {1, 0x80, true}, {2, 0x80, true}, {2, 0x7f, true}, {2, 0x80, false}};
+  for (int64_t left_tag = 0; left_tag < 4; ++left_tag) {
+    const Value left = Value::Tuple(
+        {MessageImage(left_tag, 1), Value::Tuple({Value(UBits(0x80, 8))})});
+    for (int64_t right_tag = 0; right_tag < 4; ++right_tag) {
+      for (const auto& [payload, offset, marker] : kRightInputs) {
+        const Value other =
+            Value::Tuple({MessageImage(right_tag, payload),
+                          Value::Tuple({Value(UBits(offset, 8))})});
+        const Value right = Value::Tuple({other, Value::Bool(marker)});
+        inputs.mutable_function_args()->add_args(
+            absl::StrCat(left.ToString(), "; ", right.ToString()));
+        const bool equal = left_tag == right_tag &&
+                           (left_tag != 0 || payload == 1) && offset == 0x80;
+        const bool pair_equal = equal && marker;
+        expected.push_back(Value::Tuple(
+            {Value::Bool(equal), Value::Bool(!equal), Value::Bool(pair_equal),
+             Value::Bool(!pair_equal), Value(UBits(0xc0, 8)),
+             Value(UBits(offset == 0x80 ? 0xc0 : 0x3f, 8)), left, right}));
+      }
+    }
+  }
+  SampleOptions options;
+  options.set_codegen_args(
+      {"--generator=combinational", "--nouse_system_verilog"});
+  CheckReplay(std::move(program), options, std::move(inputs), expected);
+}
+
+TEST_P(SemanticSumReplayTest, BoxArgumentsByteFirst) {
+  CheckBoxArguments("Byte(u8) = 0, End = 1");
+}
+
+TEST_P(SemanticSumReplayTest, BoxArgumentsByteLast) {
+  CheckBoxArguments("End = 1, Byte(u8) = 0");
+}
+
+TEST_F(SampleRunnerTest, DetectsChangedSumImageDespiteEquality) {
+  // The IR result agrees on equality but echoes the wrong operand.
+  SampleRunner runner(
+      GetTempPath(),
+      {.eval_ir_main = [](const std::vector<std::string>&,
+                          const std::filesystem::path&,
+                          const SampleOptions&) -> absl::StatusOr<std::string> {
+        return Value::Tuple({Value::Bool(true), MessageImage(3, 2)}).ToString();
+      }});
+  constexpr std::string_view kProgram = R"(
+enum Message: u2 { End = 1, Byte(u8) = 0 }
+fn main(left: Message, right: Message) -> (bool, Message) {
+  (left == right, left)
+}
+)";
+  SampleOptions options;
+  options.set_ir_converter_args({"--top=main"});
+  options.set_optimize_ir(false);
+  testvector::SampleInputsProto inputs;
+  inputs.mutable_function_args()->add_args(absl::StrCat(
+      MessageImage(3, 1).ToString(), "; ", MessageImage(3, 2).ToString()));
+  EXPECT_THAT(
+      runner.Run(Sample(std::string(kProgram), options, std::move(inputs))),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Result miscompare for sample 0")));
+  EXPECT_THAT(ParseValuesFile((GetTempPath() / "sample.x.results").string()),
+              IsOkAndHolds(ElementsAre(
+                  Value::Tuple({Value::Bool(true), MessageImage(3, 1)}))));
 }
 
 TEST_F(SampleRunnerTest, EvaluateIRWithImportedSemanticSumArgumentAndResult) {
@@ -1023,6 +1171,87 @@ TEST_F(SampleRunnerTest, ProcScopedCodegenPipelineProcWithState) {
   EXPECT_THAT(GetFileContents(GetTempPath() / "sample.sv.results"),
               IsOkAndHolds(HasSubstr(expected_result)));
 }
+
+void SemanticSumReplayTest::CheckProcState(bool boxed, bool proc_scoped) {
+  std::string_view item = boxed ? R"(
+struct Item { child: Message }
+const INITIAL = Item { child: Message::End };
+)"
+                                : R"(
+type Item = Message;
+const INITIAL = Message::End;
+)";
+  std::string program =
+      absl::StrCat("enum Message: u2 { End = 1, Byte(u8) = 0 }", item, R"(
+proc main {
+  input: chan<Item> in;
+  result: chan<(bool, bool, Item)> out;
+
+  config(input: chan<Item> in, result: chan<(bool, bool, Item)> out) {
+    (input, result)
+  }
+
+  init { INITIAL }
+
+  next(previous: Item) {
+    let (tok, incoming) = recv(join(), input);
+    let comparison = (previous == incoming, previous != incoming, previous);
+    let _ = send(tok, result, comparison);
+    incoming
+  }
+}
+)");
+
+  struct Tick {
+    int64_t tag;
+    int64_t payload;
+    bool equal_to_previous;
+  };
+  constexpr Tick kTicks[] = {{3, 1, false}, {3, 2, true}, {2, 2, false},
+                             {1, 7, false}, {1, 9, true}, {0, 1, false},
+                             {0, 2, false}};
+  testvector::SampleInputsProto inputs;
+  auto* input = inputs.mutable_channel_inputs()->add_inputs();
+  input->set_channel_name(proc_scoped ? "_input" : "sample__input");
+  std::vector<Value> expected;
+  Value previous = MessageImage(1, 0);
+  for (const auto& [tag, payload, equal] : kTicks) {
+    Value incoming = MessageImage(tag, payload);
+    input->add_values((boxed ? Value::Tuple({incoming}) : incoming).ToString());
+    expected.push_back(
+        Value::Tuple({Value::Bool(equal), Value::Bool(!equal),
+                      boxed ? Value::Tuple({previous}) : previous}));
+    previous = std::move(incoming);
+  }
+
+  SampleOptions options;
+  options.set_sample_type(fuzzer::SAMPLE_TYPE_PROC);
+  options.set_lower_to_proc_scoped_channels(proc_scoped);
+  options.set_codegen_args({"--generator=pipeline", "--pipeline_stages=1",
+                            "--reset=rst", "--reset_data_path=true",
+                            "--nouse_system_verilog"});
+  CheckReplay(std::move(program), options, std::move(inputs), expected);
+}
+
+TEST_P(SemanticSumReplayTest, SumState) {
+  CheckProcState(/*boxed=*/false, /*proc_scoped=*/false);
+}
+
+TEST_P(SemanticSumReplayTest, StructState) {
+  CheckProcState(/*boxed=*/true, /*proc_scoped=*/false);
+}
+
+TEST_P(SemanticSumReplayTest, ProcScopedSumState) {
+  CheckProcState(/*boxed=*/false, /*proc_scoped=*/true);
+}
+
+TEST_P(SemanticSumReplayTest, ProcScopedStructState) {
+  CheckProcState(/*boxed=*/true, /*proc_scoped=*/true);
+}
+
+INSTANTIATE_TEST_SUITE_P(Ir, SemanticSumReplayTest, ::testing::Values(false));
+INSTANTIATE_TEST_SUITE_P(Verilog, SemanticSumReplayTest,
+                         ::testing::Values(true));
 
 TEST_F(SampleRunnerTest, MiscompareNumberOfChannels) {
   SampleRunner runner(

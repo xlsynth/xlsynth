@@ -1539,6 +1539,30 @@ fn unwrap_or_zero(value: imported::Option) -> u32 {
               IsOkAndHolds(HasTypeInfo(HasNodeWithType("payload", "uN[32]"))));
 }
 
+TEST(TypecheckV2Test, IfLetRepeatsNamesInImportedGenericSumAlias) {
+  constexpr std::string_view kImported = R"(#![feature(generics)]
+pub enum Pair<T: type> { Fields { left: (bool, T, T), right: T } }
+)";
+  constexpr std::string_view kProgram = R"(#![feature(generics)]
+import imported;
+type Pair = imported::Pair<u8>;
+fn pick(x: Pair) -> u8 {
+  if let Pair::Fields { right, left: (.., right, right) } = x {
+    right
+  } else {
+    u8:0
+  }
+}
+const EQUAL = Pair::Fields { left: (false, u8:5, u8:5), right: u8:5 };
+const UNEQUAL = Pair::Fields { left: (false, u8:5, u8:3), right: u8:5 };
+const_assert!(pick(EQUAL) == u8:5);
+const_assert!(pick(UNEQUAL) == u8:0);
+)";
+  ImportData import_data = CreateImportDataForTest();
+  XLS_ASSERT_OK(TypecheckV2(kImported, "imported", &import_data));
+  XLS_EXPECT_OK(TypecheckV2(kProgram, "main", &import_data));
+}
+
 TEST(TypecheckV2Test, SemanticSumExplicitDiscriminantsMustBeDistinct) {
   EXPECT_THAT(
       R"(
@@ -2482,6 +2506,30 @@ fn failing(x: E) -> u8 {
   EXPECT_EQ(result.tm.type_info->GetRequiresImplicitToken(**failing), true);
 }
 
+TEST(TypecheckV2Test, RepeatedNamedPayloadRequiresMatchingTypesInEitherOrder) {
+  for (std::string_view fields : {"left: n, right: n", "right: n, left: n"}) {
+    SCOPED_TRACE(fields);
+    EXPECT_THAT(absl::Substitute(R"(
+enum Message { Pair { left: u8, right: u16 } }
+fn f(x: Message) -> bool {
+  match x { Message::Pair { $0 } => true, _ => false }
+}
+)",
+                                 fields),
+                TypecheckFails(HasSubstr("size mismatch")));
+  }
+}
+
+TEST(TypecheckV2Test, RepeatedPayloadNameAfterTupleRestRequiresMatchingTypes) {
+  EXPECT_THAT(R"(
+enum Message { Data((bool, u8, u16)) }
+fn f(x: Message) -> bool {
+  match x { Message::Data((.., n, n)) => true, _ => false }
+}
+)",
+              TypecheckFails(HasSubstr("size mismatch")));
+}
+
 TEST(TypecheckV2Test, SemanticSumStructPatternsRejectInvalidMemberNames) {
   constexpr std::string_view kProgram = R"(
 enum E { Pair { x: u8, y: u8 } }
@@ -2500,6 +2548,16 @@ fn f(value: E) -> u8 {
     EXPECT_THAT(absl::Substitute(kProgram, fields),
                 TypecheckFails(HasSubstr(error)));
   }
+}
+
+TEST(TypecheckV2Test, UnitConstructorRejectsNonemptyNamedPattern) {
+  EXPECT_THAT(R"(
+enum Msg { End, Byte(u8) }
+fn f(x: Msg) -> bool {
+  match x { Msg::End { value: _ } => true, _ => false }
+}
+)",
+              TypecheckFails(HasSubstr("does not take payload patterns")));
 }
 
 TEST(TypecheckV2Test, EmptyTupleConstructorRejectsStructPatternSyntax) {

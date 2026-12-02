@@ -3594,13 +3594,13 @@ TEST(AstClonerTest, CloneModuleWithIfLetsLoweredWrapsElseIfMatch) {
   constexpr std::string_view kProgram = R"(
 enum Option {
   None,
-  Some(u8),
+  Pair { left: u8, right: u8 },
 }
 
 fn unwrap_if(c: bool, x: Option, y: u8) -> u8 {
   if c {
     y
-  } else if let Option::Some(v) = x {
+  } else if let Option::Pair { right: v, left: v } = x {
     v
   } else {
     y
@@ -3642,6 +3642,10 @@ fn unwrap_if(c: bool, x: Option, y: u8) -> u8 {
       FindFirstNameDefWithId(ToAstNode(match->arms()[0]->patterns()[0]), "v");
   ASSERT_TRUE(pattern_def.has_value());
   EXPECT_EQ((*pattern_def)->definer(), match->arms()[0]);
+  std::optional<NameRef*> pattern_ref =
+      FindFirstNameRefWithId(ToAstNode(match->arms()[0]->patterns()[0]), "v");
+  ASSERT_TRUE(pattern_ref.has_value());
+  EXPECT_EQ((*pattern_ref)->name_def(), AnyNameDef(*pattern_def));
   std::optional<NameRef*> value_ref =
       FindFirstNameRefWithId(match->arms()[0]->expr(), "v");
   ASSERT_TRUE(value_ref.has_value());

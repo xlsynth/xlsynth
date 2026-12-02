@@ -344,6 +344,37 @@ static absl::StatusOr<const Type*> GetAssertArgumentType(
   return lhs_type;
 }
 
+static absl::StatusOr<std::string> FormatAssertValue(
+    const InterpValue& value, const Type& type,
+    const ValueFormatDescriptor& descriptor) {
+  absl::StatusOr<std::string> formatted =
+      value.ToFormattedString(descriptor, /*include_type_prefix=*/true);
+  if (absl::IsInvalidArgument(formatted.status()) &&
+      TypeContainsSemanticSum(type)) {
+    // Equality checked the carrier shape but accepts undeclared tags and enum
+    // members. Only use a placeholder if strict validation also rejects the
+    // encoding, so a formatter error on a valid value still propagates.
+    const absl::Status validation = ValidateInterpValueMatchesType(value, type);
+    if (absl::IsNotFound(validation) || absl::IsInvalidArgument(validation)) {
+      return absl::StrCat("<", formatted.status().message(), ">");
+    }
+    XLS_RETURN_IF_ERROR(validation);
+  }
+  return formatted;
+}
+
+static absl::StatusOr<std::pair<std::string, std::string>> FormatAssertValues(
+    const InterpValue& lhs, const InterpValue& rhs, const Type& type,
+    FormatPreference preference) {
+  XLS_ASSIGN_OR_RETURN(ValueFormatDescriptor descriptor,
+                       MakeValueFormatDescriptor(type, preference));
+  XLS_ASSIGN_OR_RETURN(std::string lhs_string,
+                       FormatAssertValue(lhs, type, descriptor));
+  XLS_ASSIGN_OR_RETURN(std::string rhs_string,
+                       FormatAssertValue(rhs, type, descriptor));
+  return std::make_pair(std::move(lhs_string), std::move(rhs_string));
+}
+
 // Returns appropriately formatted lhs and rhs values for use within an
 // assert_eq (lt, etc) message. Assert failure messages preserve the value
 // formatting (hex, binary) of literal numbers which appear in the assert
@@ -354,30 +385,24 @@ GetAssertFormattedStrings(const InterpreterStack::FormattedInterpValue& lhs,
                           const InterpreterStack::FormattedInterpValue& rhs,
                           const Bytecode& bytecode, const Frame& frame,
                           const BytecodeInterpreterOptions& options) {
-  auto formatted_pair = [&](const ValueFormatDescriptor& fmt)
-      -> absl::StatusOr<std::pair<std::string, std::string>> {
+  if (options.format_preference() == FormatPreference::kDefault &&
+      (lhs.format_descriptor.has_value() ||
+       rhs.format_descriptor.has_value())) {
+    const ValueFormatDescriptor& fmt = lhs.format_descriptor.has_value()
+                                           ? *lhs.format_descriptor
+                                           : *rhs.format_descriptor;
     XLS_ASSIGN_OR_RETURN(
         std::string lhs_string,
         lhs.value.ToFormattedString(fmt, /*include_type_prefix=*/true));
     XLS_ASSIGN_OR_RETURN(
         std::string rhs_string,
         rhs.value.ToFormattedString(fmt, /*include_type_prefix=*/true));
-    return std::make_pair(lhs_string, rhs_string);
-  };
-
-  if (options.format_preference() == FormatPreference::kDefault &&
-      (lhs.format_descriptor.has_value() ||
-       rhs.format_descriptor.has_value())) {
-    return formatted_pair(lhs.format_descriptor.has_value()
-                              ? *lhs.format_descriptor
-                              : *rhs.format_descriptor);
+    return std::make_pair(std::move(lhs_string), std::move(rhs_string));
   }
   XLS_ASSIGN_OR_RETURN(const Type* lhs_type,
                        GetAssertArgumentType(bytecode, frame));
-  XLS_ASSIGN_OR_RETURN(
-      ValueFormatDescriptor fmt,
-      MakeValueFormatDescriptor(*lhs_type, options.format_preference()));
-  return formatted_pair(fmt);
+  return FormatAssertValues(lhs.value, rhs.value, *lhs_type,
+                            options.format_preference());
 }
 
 struct AssertOperands {
@@ -458,8 +483,9 @@ absl::Status RunBuiltinAssertEq(const Bytecode& bytecode,
                                          stack.file_table()));
   stack.Push(InterpValue::MakeUnit());
   if (!eq) {
-    XLS_ASSIGN_OR_RETURN((const auto& [lhs_string, rhs_string]),
-                         GetAssertFormattedStrings(lhs, rhs, bytecode, frame, options));
+    XLS_ASSIGN_OR_RETURN(
+        (const auto& [lhs_string, rhs_string]),
+        GetAssertFormattedStrings(lhs, rhs, bytecode, frame, options));
     std::string message =
         absl::StrContains(lhs_string, '\n')
             ? absl::StrCat(
@@ -483,18 +509,10 @@ absl::Status RunBuiltinAssertEq(const Bytecode& bytecode,
       const auto& rhs_values = rhs.value.GetValuesOrDie();
       if (array_type != nullptr &&
           TypeContainsSemanticSum(array_type->element_type())) {
-        XLS_ASSIGN_OR_RETURN(
-            ValueFormatDescriptor element_descriptor,
-            MakeValueFormatDescriptor(array_type->element_type(),
-                                      options.format_preference()));
-        XLS_ASSIGN_OR_RETURN(
-            std::string lhs_element,
-            lhs_values[*i].ToFormattedString(element_descriptor,
-                                             /*include_type_prefix=*/true));
-        XLS_ASSIGN_OR_RETURN(
-            std::string rhs_element,
-            rhs_values[*i].ToFormattedString(element_descriptor,
-                                             /*include_type_prefix=*/true));
+        XLS_ASSIGN_OR_RETURN((const auto& [lhs_element, rhs_element]),
+                             FormatAssertValues(lhs_values[*i], rhs_values[*i],
+                                                array_type->element_type(),
+                                                options.format_preference()));
         message += absl::StrFormat("; first differing index: %d :: %s vs %s",
                                    *i, lhs_element, rhs_element);
       } else {
@@ -528,18 +546,11 @@ absl::Status RunBuiltinAssertNe(const Bytecode& bytecode,
                                          stack.file_table()));
   stack.Push(InterpValue::MakeUnit());
   if (eq) {
-    std::string message;
-    if (TypeContainsSemanticSum(*operand_type)) {
-      message =
-          "\n  lhs and rhs were equal; formatting values containing "
-          "semantic sums is not supported.";
-    } else {
-      XLS_ASSIGN_OR_RETURN(
-          (const auto& [lhs_string, rhs_string]),
-          GetAssertFormattedStrings(lhs, rhs, bytecode, frame, options));
-      message = absl::StrFormat("\n  lhs: %s\n  rhs: %s\n  were equal",
-                                lhs_string, rhs_string);
-    }
+    XLS_ASSIGN_OR_RETURN(
+        (const auto& [lhs_string, rhs_string]),
+        GetAssertFormattedStrings(lhs, rhs, bytecode, frame, options));
+    std::string message = absl::StrFormat(
+        "\n  lhs: %s\n  rhs: %s\n  were equal", lhs_string, rhs_string);
     if (caller_proc_id.has_value()) {
       message += absl::StrFormat(" (called from %s)",
                                  caller_proc_id.value().ToString());

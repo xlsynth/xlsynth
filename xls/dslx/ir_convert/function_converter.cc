@@ -2158,7 +2158,8 @@ absl::Status FunctionConverter::HandleFor(const For* node) {
 }
 
 absl::StatusOr<BValue> FunctionConverter::HandlePackedSumPayloadMatcher(
-    const PatternTree& matcher, BValue packed_value, const Type& matched_type) {
+    const PatternTree& matcher, BValue packed_value, const Type& matched_type,
+    PatternBindings& bindings) {
   SourceInfo loc = ToSourceInfo(GetPatternSpan(matcher));
   if (std::holds_alternative<WildcardPattern*>(matcher)) {
     // This is a nested payload, not the match root: ignoring it does not
@@ -2192,26 +2193,28 @@ absl::StatusOr<BValue> FunctionConverter::HandlePackedSumPayloadMatcher(
                 member,
                 function_builder_->BitSlice(packed_value, slice.offset,
                                             slice.width, loc),
-                member_type));
+                member_type, bindings));
         result = function_builder_->And(result, condition, loc);
       }
     }
     return result;
   } else {
-    const ParametricEnv bindings = GetParametricEnv();
-    auto resolve_type = [this, &bindings](const Type& type) {
-      return TypeToIr(package(), type, bindings);
+    const ParametricEnv env = GetParametricEnv();
+    auto resolve_type = [this, &env](const Type& type) {
+      return TypeToIr(package(), type, env);
     };
     XLS_ASSIGN_OR_RETURN(BValue value, internal::UnpackPackedSumPayload(
                                            *function_builder_, matched_type,
                                            packed_value, resolve_type, loc));
-    return HandleMatcher(matcher, value, matched_type, /*is_match_root=*/false);
+    return HandleMatcher(matcher, value, matched_type, bindings,
+                         /*is_match_root=*/false);
   }
 }
 
 absl::StatusOr<BValue> FunctionConverter::HandleSumVariantPayloadPattern(
     const PatternTree& matcher, const SumVariantPayloadPattern* pattern,
-    const BValue& matched_value, const SumType& matched_type) {
+    const BValue& matched_value, const SumType& matched_type,
+    PatternBindings& bindings) {
   const SumTypeEncoding encoding(matched_type);
   XLS_ASSIGN_OR_RETURN(SumTypeEncoding::VariantInfo variant,
                        encoding.GetVariant(pattern->constructor_ref()->attr()));
@@ -2225,24 +2228,17 @@ absl::StatusOr<BValue> FunctionConverter::HandleSumVariantPayloadPattern(
   XLS_ASSIGN_OR_RETURN(int64_t bit_count, variant.payload_bit_count());
   internal::PackedSumMemberLayout layout(bit_count);
 
-  std::vector<internal::PackedSumMemberLayout::Slice> slices;
-  slices.reserve(variant.payload_size());
-  XLS_RETURN_IF_ERROR(encoding.ForEachPayloadMember(
-      variant, [&](int64_t, const Type& type) -> absl::Status {
-        XLS_ASSIGN_OR_RETURN(auto slice, layout.Next(type));
-        slices.push_back(slice);
-        return absl::OkStatus();
-      }));
   XLS_RETURN_IF_ERROR(ForEachSumPayloadSubpattern(
       *pattern, variant.variant->variant(),
       [&](const PatternTree& subpattern, int64_t member_index) -> absl::Status {
-        const auto& slice = slices.at(member_index);
+        const Type& member_type = variant.variant->GetMemberType(member_index);
+        XLS_ASSIGN_OR_RETURN(auto slice, layout.Next(member_type));
         XLS_ASSIGN_OR_RETURN(BValue condition,
                              HandlePackedSumPayloadMatcher(
                                  subpattern,
                                  function_builder_->BitSlice(
                                      payload, slice.offset, slice.width, loc),
-                                 variant.variant->GetMemberType(member_index)));
+                                 member_type, bindings));
         result = function_builder_->And(result, condition, loc);
         return absl::OkStatus();
       }));
@@ -2253,7 +2249,15 @@ absl::StatusOr<BValue> FunctionConverter::HandleSumVariantPayloadPattern(
 
 absl::StatusOr<BValue> FunctionConverter::HandleMatcher(
     const PatternTree& matcher, const BValue& matched_value,
-    const Type& matched_type, bool is_match_root) {
+    const Type& matched_type) {
+  PatternBindings bindings(matcher);
+  return HandleMatcher(matcher, matched_value, matched_type, bindings,
+                       /*is_match_root=*/true);
+}
+
+absl::StatusOr<BValue> FunctionConverter::HandleMatcher(
+    const PatternTree& matcher, const BValue& matched_value,
+    const Type& matched_type, PatternBindings& bindings, bool is_match_root) {
   AstNode* matcher_node = ToAstNode(matcher);
   if (!std::holds_alternative<TuplePattern*>(matcher)) {
     VLOG(5) << absl::StreamFormat("Matcher is leaf: %s (%s)",
@@ -2282,6 +2286,26 @@ absl::StatusOr<BValue> FunctionConverter::HandleMatcher(
         return function_builder_->Literal(UBits(1, 1), loc);
       }
     };
+    auto match_name = [&]() -> absl::StatusOr<BValue> {
+      if (auto binding = bindings.Visit(matcher_node);
+          binding.has_value() && binding->is_binding) {
+        SetNodeToIr(binding->name_def, matched_value);
+        return root_tag_is_valid();
+      } else if (auto* ref = dynamic_cast<NameRef*>(matcher_node)) {
+        XLS_RETURN_IF_ERROR(HandleNameRef(ref));
+      }
+      // A lexical NameDef can itself be a comparison when a field declared
+      // earlier supplied its value through a NameRef.
+      XLS_ASSIGN_OR_RETURN(BValue to_match, Use(matcher_node));
+      SourceInfo loc = ToSourceInfo(GetPatternSpan(matcher));
+      XLS_ASSIGN_OR_RETURN(BValue result, equality(to_match, loc));
+      if (is_match_root && matched_type.IsSum()) {
+        // Equal invalid tags still select the hardware fallback.
+        XLS_ASSIGN_OR_RETURN(BValue declared, root_tag_is_valid());
+        return function_builder_->And(declared, result, loc);
+      }
+      return result;
+    };
     return absl::visit(
         Visitor{
             [&](WildcardPattern*) -> absl::StatusOr<BValue> {
@@ -2298,8 +2322,8 @@ absl::StatusOr<BValue> FunctionConverter::HandleMatcher(
               XLS_RET_CHECK(sum_type != nullptr)
                   << "Constructor pattern expected sum type; got: "
                   << matched_type.ToString();
-              return HandleSumVariantPayloadPattern(matcher, pattern,
-                                                    matched_value, *sum_type);
+              return HandleSumVariantPayloadPattern(
+                  matcher, pattern, matched_value, *sum_type, bindings);
             },
             [&](RestOfTuple* n) -> absl::StatusOr<BValue> {
               return Def(matcher_node, [&](const SourceInfo& loc) {
@@ -2361,25 +2385,8 @@ absl::StatusOr<BValue> FunctionConverter::HandleMatcher(
                                                 ? le(matched_value, limit)
                                                 : lt(matched_value, limit));
             },
-            [&](NameRef* n) -> absl::StatusOr<BValue> {
-              XLS_RETURN_IF_ERROR(HandleNameRef(n));
-              XLS_ASSIGN_OR_RETURN(BValue to_match, Use(n));
-              XLS_ASSIGN_OR_RETURN(BValue result,
-                                   equality(to_match, ToSourceInfo(n->span())));
-              if (is_match_root && matched_type.IsSum()) {
-                // Two runtime values can compare equal even when both root
-                // tags are invalid. Such a subject goes to the fallback.
-                XLS_ASSIGN_OR_RETURN(BValue declared, root_tag_is_valid());
-                return function_builder_->And(declared, result,
-                                              ToSourceInfo(n->span()));
-              }
-              return result;
-            },
-            [&](NameDef*) -> absl::StatusOr<BValue> {
-              XLS_ASSIGN_OR_RETURN(BValue ok, root_tag_is_valid());
-              SetNodeToIr(matcher_node, matched_value);
-              return ok;
-            },
+            [&](NameRef*) { return match_name(); },
+            [&](NameDef*) { return match_name(); },
             [&](StructPattern*) -> absl::StatusOr<BValue> {
               return absl::InternalError("Struct pattern reached leaf handler");
             },
@@ -2412,7 +2419,7 @@ absl::StatusOr<BValue> FunctionConverter::HandleMatcher(
     const Type& element_type = matched_tuple_type->GetMemberType(tuple_index);
     BValue member = function_builder_->TupleIndex(matched_value, tuple_index);
     XLS_ASSIGN_OR_RETURN(BValue cond,
-                         HandleMatcher(element, member, element_type,
+                         HandleMatcher(element, member, element_type, bindings,
                                        /*is_match_root=*/false));
     ok = function_builder_->And(ok, cond);
     tuple_index++;

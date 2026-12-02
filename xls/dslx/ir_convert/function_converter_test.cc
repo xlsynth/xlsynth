@@ -1281,67 +1281,42 @@ fn bind_whole(x: Message) -> Message {
   }
 }
 
-// Both the outer padding and the active inner sum's padding are ignored by
-// equality, without normalizing either operand's raw image.
-TEST(FunctionConverterTest,
-     SemanticSumEqualityIgnoresNestedPaddingAtRtlBoundary) {
-  constexpr std::string_view kProgram = R"(
-enum Message: u2 { Small(u4) = 0, Big(u8) = 1 }
-enum Outer: u1 { Wrapped(Message) = 0, Wide(u16) = 1 }
-fn f(x: Outer, y: Outer) -> (bool, bool, Outer, Outer) {
-  (x == y, x != y, x, y)
-}
-)";
+struct SumComparisonCase {
+  Value x;
+  Value y;
+  Value expected;
+};
+
+// Compare complete results, including any returned carriers, at each boundary.
+void ExpectSumComparisonResults(std::string_view program,
+                                absl::Span<const SumComparisonCase> cases) {
   ImportData import_data = CreateImportDataForTest();
-  XLS_ASSERT_OK_AND_ASSIGN(TypecheckedModule tm,
-                           ParseAndTypecheck(kProgram, "test_module.x",
-                                             "test_module", &import_data));
-  Function* function = tm.module->GetFunction("f").value_or(nullptr);
-  ASSERT_NE(function, nullptr);
+  XLS_ASSERT_OK_AND_ASSIGN(
+      TypecheckedModule tm,
+      ParseAndTypecheck(program, "test_module.x", "test_module", &import_data));
   PackageConversionData package = MakeConversionData("test_module_package");
-  PackageData package_data{.conversion_info = &package};
-  FunctionConverter converter(package_data, tm.module, &import_data,
-                              ConvertOptions(), /*proc_data=*/nullptr,
-                              /*channel_scope=*/nullptr, /*is_top=*/true);
-  XLS_ASSERT_OK(
-      converter.HandleFunction(function, tm.type_info, ParametricEnv{}));
+  XLS_ASSERT_OK(ConvertOneFunctionIntoPackage(tm.module, "f", &import_data,
+                                              /*parametric_env=*/nullptr,
+                                              ConvertOptions(), &package));
   XLS_ASSERT_OK_AND_ASSIGN(xls::Function * ir_function,
                            package.package->GetFunction("__test_module__f"));
-
-  // The slot contains six outer padding bits, the two-bit Message tag, four
-  // inner padding bits, and the four meaningful Small payload bits.
-  const Value dirty = Value::Tuple(
-      {Value(UBits(0, 1)), Value::Tuple({Value(UBits(0xfcfa, 16))})});
-  const Value canonical = Value::Tuple(
-      {Value(UBits(0, 1)), Value::Tuple({Value(UBits(0x000a, 16))})});
-  const Value different = Value::Tuple(
-      {Value(UBits(0, 1)), Value::Tuple({Value(UBits(0x000b, 16))})});
-  ASSERT_NE(dirty, canonical);
-
-  struct Case {
-    Value rhs;
-    bool equal;
-  };
-  const std::vector<Case> cases = {{canonical, true}, {different, false}};
   std::vector<absl::flat_hash_map<std::string, Value>> rtl_inputs;
   std::vector<Value> expected_outputs;
   XLS_ASSERT_OK_AND_ASSIGN(auto jit, FunctionJit::Create(ir_function));
-  for (const Case& test_case : cases) {
-    SCOPED_TRACE(test_case.rhs.ToString());
-    const Value expected =
-        Value::Tuple({Value(UBits(test_case.equal, 1)),
-                      Value(UBits(!test_case.equal, 1)), dirty, test_case.rhs});
-    const std::vector<Value> arguments = {dirty, test_case.rhs};
+  for (const SumComparisonCase& test_case : cases) {
+    SCOPED_TRACE(test_case.x.ToString());
+    SCOPED_TRACE(test_case.y.ToString());
+    const std::vector<Value> arguments = {test_case.x, test_case.y};
     XLS_ASSERT_OK_AND_ASSIGN(InterpreterResult<Value> interpreted,
                              InterpretFunction(ir_function, arguments));
-    EXPECT_EQ(interpreted.value, expected);
+    EXPECT_EQ(interpreted.value, test_case.expected);
     EXPECT_THAT(interpreted.events.GetAssertMessages(), testing::IsEmpty());
     XLS_ASSERT_OK_AND_ASSIGN(InterpreterResult<Value> jitted,
                              jit->Run(arguments));
-    EXPECT_EQ(jitted.value, expected);
+    EXPECT_EQ(jitted.value, test_case.expected);
     EXPECT_THAT(jitted.events.GetAssertMessages(), testing::IsEmpty());
-    rtl_inputs.push_back({{"x", dirty}, {"y", test_case.rhs}});
-    expected_outputs.push_back(expected);
+    rtl_inputs.push_back({{"x", test_case.x}, {"y", test_case.y}});
+    expected_outputs.push_back(test_case.expected);
   }
 
   XLS_ASSERT_OK(package.package->SetTop(ir_function));
@@ -1358,6 +1333,42 @@ fn f(x: Outer, y: Outer) -> (bool, bool, Outer, Outer) {
   EXPECT_THAT(simulator.RunBatched(rtl_inputs), IsOkAndHolds(expected_outputs));
 }
 
+TEST(FunctionConverterTest,
+     SemanticSumEqualityIgnoresNestedPaddingAtRtlBoundary) {
+  constexpr std::string_view kProgram = R"(#![feature(generics)]
+enum Message: u2 { Small(u4) = 0, Big(u8) = 1 }
+enum Outer: u1 { Wrapped(Message) = 0, Wide(u16) = 1 }
+struct Box { values: Outer[1] }
+fn compare<T: type>(x: T, y: T) -> (bool, bool) { (x == y, x != y) }
+fn f(x: Outer, y: Outer) -> (bool, bool, Outer, Outer) {
+  let (eq, ne) = compare(Box { values: [x] }, Box { values: [y] });
+  (eq, ne, x, y)
+}
+)";
+  auto wrapped = [](uint64_t slot) {
+    return Value::Tuple(
+        {Value::Bool(false), Value::Tuple({Value(UBits(slot, 16))})});
+  };
+  struct Case {
+    uint64_t lhs;
+    uint64_t rhs;
+    bool equal;
+  };
+  // The low ten bits hold the Message. Small uses only the low nibble,
+  // Big uses the full byte, and tags 2 and 3 use no payload.
+  std::vector<SumComparisonCase> cases;
+  for (const Case& c : {Case{0xfcfa, 0x000a, true}, Case{0xfcfa, 0x000b, false},
+                        Case{0xfdfa, 0x010a, false}, Case{0xfffa, 0x030b, true},
+                        Case{0xfffa, 0x020b, false}}) {
+    const Value x = wrapped(c.lhs);
+    const Value y = wrapped(c.rhs);
+    cases.push_back(
+        {x, y,
+         Value::Tuple({Value::Bool(c.equal), Value::Bool(!c.equal), x, y})});
+  }
+  ExpectSumComparisonResults(kProgram, cases);
+}
+
 // Padding may be unknown even when every tag and active field is known.
 // Case equality catches both lost X bits in transport and Xs leaking into
 // semantic matching or equality; the two-state Value API cannot express either.
@@ -1366,7 +1377,7 @@ TEST(FunctionConverterTest, SemanticSumUnknownPaddingAtRtlBoundary) {
 enum Message: u2 { Small(u4) = 0, Big(u8) = 1 }
 enum Outer: u1 { Wrapped(Message) = 0, Wide(u16) = 1 }
 fn f(x: Message, y: Outer) ->
-    (Message, u8, bool, bool, Outer, u8, bool, bool) {
+    (Message, u8, bool, bool, Outer, u8, bool, bool, bool, bool, bool, bool) {
   let matched = match x {
     Message::Small(v) => v as u8,
     Message::Big(v) => v,
@@ -1380,8 +1391,14 @@ fn f(x: Message, y: Outer) ->
   };
   let small_ten = Message::Small(u4:10);
   let wrapped_ten = Outer::Wrapped(small_ten);
+  let peer = match y {
+    Outer::Wrapped(inner) => inner,
+    Outer::Wide(_) => small_ten,
+  };
+  let wrapped_x = Outer::Wrapped(x);
   (x, matched, x == small_ten, x != small_ten,
-   y, nested_matched, y == wrapped_ten, y != wrapped_ten)
+   y, nested_matched, y == wrapped_ten, y != wrapped_ten,
+   x == peer, x != peer, y == wrapped_x, y != wrapped_x)
 }
 )";
   ImportData import_data = CreateImportDataForTest();
@@ -1420,7 +1437,7 @@ module testbench;
   reg [9:0] x;
   reg [16:0] y;
   // Tuple fields are flattened MSB-first in the DSLX return order.
-  wire [46:0] result;
+  wire [50:0] result;
   sum_unknown_padding dut(.x(x), .y(y), .out(result));
   initial begin
     // y has six outer padding bits and four inactive bits in its inner Message.
@@ -1430,14 +1447,29 @@ module testbench;
     #1;
     $display("ten_ok=%b result=%b", result === {
       10'b00_xxxx_1010, 8'd10, 1'b1, 1'b0,
-      17'b0_xxxxxx_00_xxxx_1011, 8'd11, 1'b0, 1'b1
+      17'b0_xxxxxx_00_xxxx_1011, 8'd11, 1'b0, 1'b1, 4'b0101
     }, result);
     x = 10'b00_xxxx_1011;
     y = 17'b0_xxxxxx_00_xxxx_1010;
     #1;
     $display("eleven_ok=%b result=%b", result === {
       10'b00_xxxx_1011, 8'd11, 1'b0, 1'b1,
-      17'b0_xxxxxx_00_xxxx_1010, 8'd10, 1'b1, 1'b0
+      17'b0_xxxxxx_00_xxxx_1010, 8'd10, 1'b1, 1'b0, 4'b0101
+    }, result);
+    // The final Big match arm exposes the raw payload on an undeclared
+    // tag. Both direct and wrapped comparisons must still be known.
+    x = 10'b11_xxxx_xxxx;
+    y = 17'b0_xxxxxx_11_0000_1011;
+    #1;
+    $display("same_tag_ok=%b result=%b", result === {
+      10'b11_xxxx_xxxx, 8'bxxxx_xxxx, 1'b0, 1'b1,
+      17'b0_xxxxxx_11_0000_1011, 8'd11, 1'b0, 1'b1, 4'b1010
+    }, result);
+    y = 17'b0_xxxxxx_10_xxxx_xxxx;
+    #1;
+    $display("different_tags_ok=%b result=%b", result === {
+      10'b11_xxxx_xxxx, 8'bxxxx_xxxx, 1'b0, 1'b1,
+      17'b0_xxxxxx_10_xxxx_xxxx, 8'bxxxx_xxxx, 1'b0, 1'b1, 4'b0101
     }, result);
     $finish;
   end
@@ -1449,6 +1481,9 @@ endmodule
                      file_type));
   EXPECT_THAT(stdout_stderr.first, testing::HasSubstr("ten_ok=1 result="));
   EXPECT_THAT(stdout_stderr.first, testing::HasSubstr("eleven_ok=1 result="));
+  EXPECT_THAT(stdout_stderr.first, testing::HasSubstr("same_tag_ok=1 result="));
+  EXPECT_THAT(stdout_stderr.first,
+              testing::HasSubstr("different_tags_ok=1 result="));
 }
 
 TEST(FunctionConverterTest, PreservesMalformedExplicitSingleVariantSumImage) {
@@ -1462,37 +1497,27 @@ enum Outer: u1 {
   Wrap(Inner) = 0,
 }
 
-fn f(x: Outer) -> u4 {
-  match x {
+fn f(x: Outer, y: Outer) -> (u4, bool) {
+  let image = match x {
     Outer::Wrap(_) => u4:0,
     invalid!(raw) => raw,
-  }
+  };
+  (image, x == y)
 }
 )";
-
-  ImportData import_data = CreateImportDataForTest();
-  XLS_ASSERT_OK_AND_ASSIGN(TypecheckedModule tm,
-                           ParseAndTypecheck(kProgram, "test_module.x",
-                                             "test_module", &import_data));
-  Function* f = tm.module->GetFunction("f").value();
-  ASSERT_NE(f, nullptr);
-
-  const ConvertOptions convert_options;
-  PackageConversionData package = MakeConversionData("test_module_package");
-  PackageData package_data{.conversion_info = &package};
-  FunctionConverter converter(package_data, tm.module, &import_data,
-                              convert_options, /*proc_data=*/nullptr,
-                              /*channel_scope=*/nullptr, /*is_top=*/true);
-  XLS_ASSERT_OK(converter.HandleFunction(f, tm.type_info, ParametricEnv{}));
-  XLS_ASSERT_OK_AND_ASSIGN(xls::Function * ir_function,
-                           package.package->GetFunction("__test_module__f"));
-
-  const Value malformed = Value::Tuple(
-      {Value(UBits(/*value=*/1, /*bit_count=*/1)),
-       Value::Tuple({Value(UBits(/*value=*/0b011, /*bit_count=*/3))})});
-  XLS_ASSERT_OK_AND_ASSIGN(InterpreterResult<Value> result,
-                           InterpretFunction(ir_function, {malformed}));
-  EXPECT_EQ(result.value, Value(UBits(/*value=*/0b1011, /*bit_count=*/4)));
+  auto outer = [](uint64_t tag, uint64_t slot) {
+    return Value::Tuple(
+        {Value(UBits(tag, 1)), Value::Tuple({Value(UBits(slot, 3))})});
+  };
+  // Only a declared Wrap observes the low bit of its payload.
+  ExpectSumComparisonResults(
+      kProgram,
+      {{outer(1, 3), outer(1, 2),
+        Value::Tuple({Value(UBits(0b1011, 4)), Value::Bool(true)})},
+       {outer(0, 3), outer(0, 2),
+        Value::Tuple({Value(UBits(0, 4)), Value::Bool(false)})},
+       {outer(1, 3), outer(0, 3),
+        Value::Tuple({Value(UBits(0b1011, 4)), Value::Bool(false)})}});
 }
 
 TEST(FunctionConverterTest, NestedSumMatchSelectsOneArmForValueAndTrace) {
@@ -1876,15 +1901,20 @@ endmodule
   EXPECT_EQ(output.substr(0, end), expected_stdout);
 }
 
-TEST(FunctionConverterTest, SharedSumEqualityDirectCallersPreserveFallback) {
-  constexpr std::string_view kProgram = R"(
-enum R: u2 { Wide(u8) = 0, Narrow(u4) = 1 }
+TEST(FunctionConverterTest, SharedSumEqualityAndGenericAssertionEvents) {
+  constexpr std::string_view kProgram = R"(#![feature(generics)]
+enum Code: u2 { Ok = 0 }
+enum R: u2 { Wide(u8) = 0, Flag(Code) = 2, Narrow(u4) = 1 }
 enum Left { Wrap((R, R)) }
 enum Right { Wrap(R[2]) }
 enum S: u2 { A(Left) = 0, B(Right) = 1 }
 const K = S::A(Left::Wrap((R::Narrow(u4:10), R::Wide(u8:37))));
-fn f(x: S, y: S) -> (bool, bool, bool) {
+fn check<T: type>(x: T, y: T) {
   assert_eq(x, y);
+  assert_ne(x, y)
+}
+fn f(x: S, y: S) -> (bool, bool, bool) {
+  check(x, y);
   (x == y, x != y, match x { K => true, _ => false })
 }
 )";
@@ -1892,30 +1922,6 @@ fn f(x: S, y: S) -> (bool, bool, bool) {
   XLS_ASSERT_OK_AND_ASSIGN(TypecheckedModule tm,
                            ParseAndTypecheck(kProgram, "test_module.x",
                                              "test_module", &import_data));
-  PackageConversionData package = MakeConversionData("test_module_package");
-  PackageData package_data{.conversion_info = &package};
-  FunctionConverter converter(package_data, tm.module, &import_data,
-                              ConvertOptions{}, /*proc_data=*/nullptr,
-                              /*channel_scope=*/nullptr, /*is_top=*/true);
-  Function* source_function = tm.module->GetFunction("f").value();
-  XLS_ASSERT_OK_AND_ASSIGN(
-      auto constant_deps,
-      GetConstantDepFreevars(source_function->body(), *tm.type_info));
-  for (ConstantDef* dependency : constant_deps) {
-    converter.AddConstantDep(dependency);
-  }
-  XLS_ASSERT_OK(
-      converter.HandleFunction(source_function, tm.type_info, ParametricEnv{}));
-  XLS_ASSERT_OK_AND_ASSIGN(
-      xls::Function * function,
-      package.package->GetFunction("__itok__test_module__f"));
-  int64_t assert_count = 0;
-  for (xls::Node* node : function->nodes()) {
-    assert_count += node->Is<xls::Assert>();
-  }
-  EXPECT_EQ(assert_count,
-            1);  // Only the source assert_eq, never tag validation.
-  XLS_ASSERT_OK_AND_ASSIGN(auto jit, FunctionJit::Create(function));
   auto sum = [](uint64_t tag, uint64_t payload) {
     return Value::Tuple(
         {Value(UBits(tag, 2)), Value::Tuple({Value(UBits(payload, 20))})});
@@ -1931,28 +1937,55 @@ fn f(x: S, y: S) -> (bool, bool, bool) {
       // Equal first members cannot substitute for unequal second members.
       {sum(0, (0x1fa << 10) | 37), sum(0, (0x10a << 10) | 38), false, true},
       {sum(1, (37 << 10) | 0x1fa), sum(1, (37 << 10) | 0x10a), true, false},
-      // Both outer and inner malformed tags use their final constructor, but
-      // still compare their original tag bits and ignore only inactive padding.
-      {sum(3, (37 << 10) | 0x3fa), sum(3, (37 << 10) | 0x30a), true, false},
-      {sum(3, (37 << 10) | 0x3fa), sum(2, (37 << 10) | 0x30a), false, false},
+      // Compare an undeclared child in an active tuple and array.
+      {sum(0, (0x3fa << 10) | 37), sum(0, (0x30b << 10) | 37), true, false},
+      {sum(1, (37 << 10) | 0x3fa), sum(1, (37 << 10) | 0x30b), true, false},
+      // Flag compares the two active Code bits even for undeclared code 2.
+      {sum(0, (0x202 << 10) | 37), sum(0, (0x2fe << 10) | 37), true, false},
+      {sum(0, (0x202 << 10) | 37), sum(0, (0x200 << 10) | 37), false, false},
+      // An undeclared outer tag ignores even the different Wide bytes.
+      {sum(3, (37 << 10) | 0x3fa), sum(3, (38 << 10) | 0x30b), true, false},
+      {sum(3, (37 << 10) | 0x3fa), sum(2, (37 << 10) | 0x3fa), false, false},
   };
-  for (const Case& test_case : cases) {
-    SCOPED_TRACE(test_case.lhs.ToString());
-    SCOPED_TRACE(test_case.rhs.ToString());
-    const std::vector<Value> args = {Value::Token(), Value::Bool(true),
-                                     test_case.lhs, test_case.rhs};
-    const Value expected =
-        Value::Tuple({Value::Token(),
-                      Value::Tuple({Value::Bool(test_case.equal),
-                                    Value::Bool(!test_case.equal),
-                                    Value::Bool(test_case.matches_constant)})});
-    XLS_ASSERT_OK_AND_ASSIGN(auto interpreted,
-                             InterpretFunction(function, args));
-    EXPECT_EQ(interpreted.value, expected);
-    EXPECT_EQ(interpreted.events.GetAssertMessages().size(), !test_case.equal);
-    XLS_ASSERT_OK_AND_ASSIGN(auto jitted, jit->Run(args));
-    EXPECT_EQ(jitted.value, expected);
-    EXPECT_EQ(jitted.events.GetAssertMessages().size(), !test_case.equal);
+  for (bool emit_assert : {true, false}) {
+    SCOPED_TRACE(emit_assert);
+    ConvertOptions options;
+    options.emit_assert = emit_assert;
+    PackageConversionData package = MakeConversionData("test_module_package");
+    XLS_ASSERT_OK(ConvertOneFunctionIntoPackage(tm.module, "f", &import_data,
+                                                /*parametric_env=*/nullptr,
+                                                options, &package));
+    XLS_ASSERT_OK_AND_ASSIGN(xls::Function * function,
+                             package.package->GetFunction("__test_module__f"));
+    int64_t assert_count = 0;
+    for (const auto& fn : package.package->functions()) {
+      for (xls::Node* node : fn->nodes()) {
+        assert_count += node->Is<xls::Assert>();
+      }
+    }
+    EXPECT_EQ(assert_count, emit_assert ? 2 : 0);
+    XLS_ASSERT_OK_AND_ASSIGN(auto jit, FunctionJit::Create(function));
+    for (const Case& c : cases) {
+      SCOPED_TRACE(c.lhs.ToString());
+      SCOPED_TRACE(c.rhs.ToString());
+      const Value expected =
+          Value::Tuple({Value::Bool(c.equal), Value::Bool(!c.equal),
+                        Value::Bool(c.matches_constant)});
+      const std::vector<Value> args = {c.lhs, c.rhs};
+      XLS_ASSERT_OK_AND_ASSIGN(auto interpreted,
+                               InterpretFunction(function, args));
+      XLS_ASSERT_OK_AND_ASSIGN(auto jitted, jit->Run(args));
+      for (const auto* result : {&interpreted, &jitted}) {
+        EXPECT_EQ(result->value, expected);
+        if (emit_assert) {
+          EXPECT_THAT(result->events.GetAssertMessages(),
+                      testing::ElementsAre(testing::HasSubstr(
+                          c.equal ? "assert_ne" : "assert_eq")));
+        } else {
+          EXPECT_THAT(result->events.GetAssertMessages(), testing::IsEmpty());
+        }
+      }
+    }
   }
 }
 
@@ -2081,56 +2114,44 @@ fn f(x: Outer) -> u36 {
   }
 }
 
-TEST(FunctionConverterTest,
-     MalformedSumEqualityUsesLastConstructorPayloadAndTag) {
-  constexpr std::string_view kProgram = R"(
-enum Message: u2 {
-  Wide(u8) = 0,
-  Narrow(u4) = 1,
+Value ByteMessage(uint64_t raw) {
+  return Value::Tuple(
+      {Value(UBits(raw >> 8, 2)), Value::Tuple({Value(UBits(raw & 0xff, 8))})});
 }
 
-fn f(x: Message, y: Message) -> bool {
-  x == y
+TEST(FunctionConverterTest, SumEqualityIgnoresUndeclaredPayloadInEitherOrder) {
+  std::vector<SumComparisonCase> cases;
+  for (uint64_t lhs_tag = 0; lhs_tag < 4; ++lhs_tag) {
+    for (uint64_t rhs_tag = 0; rhs_tag < 4; ++rhs_tag) {
+      for (uint64_t rhs_byte : {0xfa, 0x0b}) {
+        const uint64_t raw = (lhs_tag << 8) | 0xfa;
+        const Value x = ByteMessage(raw);
+        const Value y = ByteMessage((rhs_tag << 8) | rhs_byte);
+        const bool equal =
+            lhs_tag == rhs_tag && (lhs_tag != 0 || rhs_byte == 0xfa);
+        // A nested value pattern compares even undeclared tags. At the
+        // match root, an undeclared tag always selects invalid!(raw).
+        const uint64_t root = lhs_tag >= 2 ? raw : equal;
+        cases.push_back(
+            {x, y,
+             Value::Tuple({Value::Bool(equal), Value::Bool(!equal),
+                           Value::Bool(equal), Value(UBits(root, 10)), x, y})});
+      }
+    }
+  }
+  for (const std::string variants :
+       {"Byte(u8) = 0, End = 1", "End = 1, Byte(u8) = 0"}) {
+    SCOPED_TRACE(variants);
+    const std::string program = "enum Message: u2 { " + variants + R"( }
+enum Outer: u2 { Wrap(Message) = 0, Empty = 1 }
+fn f(x: Message, y: Message) -> (bool, bool, bool, u10, Message, Message) {
+  let nested = match Outer::Wrap(x) { Outer::Wrap(y) => true, _ => false };
+  let root = match x { y => u10:1, _ => u10:0, invalid!(raw) => raw };
+  (x == y, x != y, nested, root, x, y)
 }
 )";
-
-  ImportData import_data = CreateImportDataForTest();
-  XLS_ASSERT_OK_AND_ASSIGN(TypecheckedModule tm,
-                           ParseAndTypecheck(kProgram, "test_module.x",
-                                             "test_module", &import_data));
-  Function* f = tm.module->GetFunction("f").value();
-  ASSERT_NE(f, nullptr);
-
-  const ConvertOptions convert_options;
-  PackageConversionData package = MakeConversionData("test_module_package");
-  PackageData package_data{.conversion_info = &package};
-  FunctionConverter converter(package_data, tm.module, &import_data,
-                              convert_options, /*proc_data=*/nullptr,
-                              /*channel_scope=*/nullptr,
-                              /*is_top=*/true);
-  XLS_ASSERT_OK(converter.HandleFunction(f, tm.type_info, ParametricEnv{}));
-  XLS_ASSERT_OK_AND_ASSIGN(xls::Function * ir_function,
-                           package.package->GetFunction("__test_module__f"));
-
-  const Value malformed = Value::Tuple(
-      {Value(UBits(/*value=*/3, /*bit_count=*/2)),
-       Value::Tuple({Value(UBits(/*value=*/0xfa, /*bit_count=*/8))})});
-  const Value same_tag_and_active_payload = Value::Tuple(
-      {Value(UBits(/*value=*/3, /*bit_count=*/2)),
-       Value::Tuple({Value(UBits(/*value=*/0x0a, /*bit_count=*/8))})});
-  const Value other_invalid_tag = Value::Tuple(
-      {Value(UBits(/*value=*/2, /*bit_count=*/2)),
-       Value::Tuple({Value(UBits(/*value=*/0xfa, /*bit_count=*/8))})});
-
-  XLS_ASSERT_OK_AND_ASSIGN(
-      InterpreterResult<Value> equal,
-      InterpretFunction(ir_function, {malformed, same_tag_and_active_payload}));
-  EXPECT_EQ(equal.value, Value(UBits(/*value=*/1, /*bit_count=*/1)));
-
-  XLS_ASSERT_OK_AND_ASSIGN(
-      InterpreterResult<Value> unequal,
-      InterpretFunction(ir_function, {malformed, other_invalid_tag}));
-  EXPECT_EQ(unequal.value, Value(UBits(/*value=*/0, /*bit_count=*/1)));
+    ExpectSumComparisonResults(program, cases);
+  }
 }
 
 TEST(FunctionConverterTest, ConstMatchBindsNestedPayloadInBytecodeAndIr) {
@@ -2141,6 +2162,7 @@ fn pair<R: u4>(x: u4) -> u4 {
   const X = Outer::Wrap(Inner::Pair { left: u4:11, right: R });
   const match X {
     Outer::Wrap(Inner::Pair { right: n, left: n }) => n + x,
+    Outer::Wrap(Inner::Pair { right: n, left: _ }) => n,
     _ => u4:0,
   }
 }
@@ -2160,7 +2182,7 @@ fn f(x: u4) -> (u4, u4) { (pair<u4:11>(x), pair<u4:3>(x)) }
       BytecodeInterpreter::Interpret(&import_data, bytecode.get(),
                                      {InterpValue::MakeUBits(4, 2)}));
   const Value expected =
-      Value::Tuple({Value(UBits(13, 4)), Value(UBits(0, 4))});
+      Value::Tuple({Value(UBits(13, 4)), Value(UBits(3, 4))});
   EXPECT_THAT(interpreted.ConvertToIr(),
               ::absl_testing::IsOkAndHolds(expected));
 
@@ -2201,6 +2223,41 @@ fn f() -> (u4[0], u4) {
   InterpreterEvents events;
   XLS_ASSERT_OK(jit->RunWithViews({}, absl::MakeSpan(&result, 1), &events));
   EXPECT_EQ(result, 11);
+}
+
+TEST(FunctionConverterTest, EmptyNamedPatternMatchesUnitInBytecodeAndIr) {
+  constexpr std::string_view kProgram = R"(
+enum Msg { End, Byte(u8) }
+fn f(x: Msg) -> bool {
+  match x { Msg::End {} => true, _ => false }
+}
+)";
+  ImportData import_data = CreateImportDataForTest();
+  XLS_ASSERT_OK_AND_ASSIGN(TypecheckedModule tm,
+                           ParseAndTypecheck(kProgram, "test_module.x",
+                                             "test_module", &import_data));
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f,
+                           tm.module->GetMemberOrError<Function>("f"));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      auto bytecode,
+      BytecodeEmitter::Emit(&import_data, tm.type_info, *f, ParametricEnv{}));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      auto package,
+      ConvertModuleToPackage(tm.module, &import_data, ConvertOptions()));
+  XLS_ASSERT_OK_AND_ASSIGN(xls::Function * ir,
+                           package.package->GetFunction("__test_module__f"));
+  for (int64_t tag : {0, 1}) {
+    SCOPED_TRACE(tag);
+    const InterpValue input = InterpValue::MakeTuple(
+        {InterpValue::MakeUBits(1, tag),
+         InterpValue::MakeTuple({InterpValue::MakeUBits(8, tag == 0 ? 0 : 7)})});
+    EXPECT_THAT(BytecodeInterpreter::Interpret(&import_data, bytecode.get(),
+                                               {input}),
+                IsOkAndHolds(InterpValue::MakeBool(tag == 0)));
+    XLS_ASSERT_OK_AND_ASSIGN(Value arg, input.ConvertToIr());
+    XLS_ASSERT_OK_AND_ASSIGN(auto result, InterpretFunction(ir, {arg}));
+    EXPECT_EQ(result.value, Value::Bool(tag == 0));
+  }
 }
 
 TEST(FunctionConverterTest, NamedPayloadPatternsProjectDeclaredSlices) {
@@ -2249,6 +2306,74 @@ fn f(x: Outer) -> (u4, u4) {
     EXPECT_EQ(result.value, Value::Tuple({Value(UBits(c.reversed, 4)),
                                           Value(UBits(c.declared, 4))}));
   }
+}
+
+TEST(FunctionConverterTest, NamedPatternsPreserveFirstDeclaredImage) {
+  constexpr std::string_view kProgram = R"(
+enum Inner: u2 { End = 1, Byte(u8) = 0 }
+enum Message: u2 {
+  Pair { left: (bool, u3, Inner), right: Inner } = 0,
+  Unit = 1,
+}
+fn f(x: Message, y: Inner) -> (Inner, Inner, Inner, Inner, Inner) {
+  let reversed = match x {
+    Message::Pair { right: n, left: (.., n) } => n,
+    _ => Inner::End,
+  };
+  let declared = match x {
+    Message::Pair { left: (.., n), right: n } => n,
+    _ => Inner::End,
+  };
+  let chained = if let Message::Unit = x {
+    Inner::End
+  } else if let Message::Pair { right, left: (.., right) } = x {
+    right
+  } else {
+    Inner::End
+  };
+  let expected = y;
+  let prebound = match x {
+    Message::Pair { right: expected, left: (.., expected) } => expected,
+    _ => Inner::End,
+  };
+  let fallback = match x {
+    Message::Unit => Inner::End,
+    Message::Pair { left: (.., Inner::End), right: _ } => Inner::End,
+    Message::Pair { left: (.., Inner::Byte(_)), right: _ } => Inner::End,
+    Message::Pair { right: n, left: (.., n) } => n,
+  };
+  (reversed, declared, chained, prebound, fallback)
+}
+)";
+  struct Case {
+    uint64_t tag;
+    uint64_t left;
+    uint64_t right;
+    uint64_t y;
+    uint64_t selected;
+    uint64_t prebound;
+    uint64_t fallback;
+  };
+  // The last constructor pattern is the hardware fallback after all valid
+  // inputs are covered. Its binding comes from the left even on a mismatch.
+  std::vector<SumComparisonCase> cases;
+  for (const Case& c : {
+           Case{0, 0x101, 0x102, 0x103, 0x101, 0x103, 0x100},
+           Case{0, 0x3fa, 0x30b, 0x301, 0x3fa, 0x301, 0x3fa},
+           Case{0, 0x3fa, 0x20b, 0x3fa, 0x100, 0x100, 0x3fa},
+           Case{0, 0x007, 0x007, 0x009, 0x007, 0x100, 0x100},
+           Case{3, 0x007, 0x009, 0x007, 0x100, 0x100, 0x007},
+       }) {
+    const uint64_t slot = (0xb << 20) | (c.left << 10) | c.right;
+    const Value pair = Value::Tuple(
+        {Value(UBits(c.tag, 2)), Value::Tuple({Value(UBits(slot, 24))})});
+    const Value selected = ByteMessage(c.selected);
+    cases.push_back(
+        {pair, ByteMessage(c.y),
+         Value::Tuple({selected, selected, selected, ByteMessage(c.prebound),
+                       ByteMessage(c.fallback)})});
+  }
+  ExpectSumComparisonResults(kProgram, cases);
 }
 
 TEST(FunctionConverterTest, MalformedSumUsesFinalConstructorPayloadFallback) {

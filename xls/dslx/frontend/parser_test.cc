@@ -1242,6 +1242,32 @@ TEST_F(ParserTest, MatchPatternNamesUseArmDefiner) {
   }
 }
 
+TEST_F(ParserTest, RepeatedNamedFieldsUseFirstWrittenDefinitionInEachArm) {
+  XLS_ASSERT_OK_AND_ASSIGN(Expr * expr,
+                           ParseExpr(R"(
+match x {
+  Message::A { right, left: right } => right,
+  Message::B { left: right, right } => right,
+}
+)",
+                                     /*predefine=*/{"x", "Message"}));
+  auto* match = absl::down_cast<Match*>(expr);
+  ASSERT_EQ(match->arms().size(), 2);
+  for (MatchArm* arm : match->arms()) {
+    std::vector<PatternLeaf> leaves = FlattenPattern(arm->patterns().at(0));
+    ASSERT_EQ(leaves.size(), 3);
+    ASSERT_TRUE(std::holds_alternative<NameDef*>(leaves[1]));
+    NameDef* def = std::get<NameDef*>(leaves[1]);
+    EXPECT_EQ(def->definer(), arm);
+    ASSERT_TRUE(std::holds_alternative<NameRef*>(leaves[2]));
+    NameRef* ref = std::get<NameRef*>(leaves[2]);
+    EXPECT_LT(def->span().start(), ref->span().start());
+    EXPECT_EQ(ref->name_def(), AnyNameDef(def));
+    EXPECT_EQ(absl::down_cast<NameRef*>(arm->expr())->name_def(),
+              AnyNameDef(def));
+  }
+}
+
 TEST_F(ParserTest, ParseLetWildcardBindingTwice) {
   const char* text = R"({
   let (y, y) = (u32:0, u32:0);

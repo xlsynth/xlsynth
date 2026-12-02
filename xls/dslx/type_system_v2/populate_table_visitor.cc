@@ -807,9 +807,11 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
     XLS_RETURN_IF_ERROR(table_.SetTypeAnnotation(node, pattern_type));
 
     const SumVariant* variant = sum_constructor_ref->variant;
-    const NameRef* matched_type_variable = *table_.GetTypeVariable(node);
+    std::optional<const NameRef*> matched_type_variable =
+        table_.GetTypeVariable(node);
+    XLS_RET_CHECK(matched_type_variable.has_value());
     const TypeAnnotation* sum_value_type =
-        module_.Make<TypeVariableTypeAnnotation>(matched_type_variable);
+        module_.Make<TypeVariableTypeAnnotation>(*matched_type_variable);
     const auto* tuple_payload = std::get_if<TuplePattern*>(&node->payload());
     const auto* struct_payload = std::get_if<StructPattern*>(&node->payload());
     if (variant->is_unit()) {
@@ -1026,26 +1028,21 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
   // user-specified type).
   absl::Status HandleTuplePatternChildren(const TuplePattern* subtree,
                                           const TypeAnnotation* type) {
-    std::optional<int> rest_of_tuple_index;
-    for (int i = 0; i < subtree->members().size(); i++) {
+    // A repeated name needs the type variable created at its first occurrence.
+    // After `..`, only the tuple index is relative to the end of the tuple.
+    bool after_rest = false;
+    for (int i = 0; i < subtree->members().size(); ++i) {
       if (IsRestOfTupleLeaf(subtree->members()[i])) {
-        rest_of_tuple_index = i;
-        break;
-      }
-      XLS_RETURN_IF_ERROR(HandleTuplePatternChild(subtree, type, i));
-    }
-
-    if (rest_of_tuple_index.has_value()) {
-      for (int i = subtree->members().size() - 1; i > *rest_of_tuple_index;
-           i--) {
-        if (IsRestOfTupleLeaf(subtree->members()[i])) {
+        if (after_rest) {
           return TypeInferenceErrorStatus(
               GetPatternSpan(subtree->members()[i]), /*type=*/nullptr,
               "`..` can only be used once per tuple pattern.", file_table_);
         }
-        XLS_RETURN_IF_ERROR(HandleTuplePatternChild(
-            subtree, type, i, /*use_right_based_index_in_type=*/true));
+        after_rest = true;
+        continue;
       }
+      XLS_RETURN_IF_ERROR(HandleTuplePatternChild(
+          subtree, type, i, /*use_right_based_index_in_type=*/after_rest));
     }
     return absl::OkStatus();
   }
@@ -1058,10 +1055,10 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
   // This function also sets a type variable on the child so that its
   // parent-derived type will be unified with any other information that
   // traversing it picks up (e.g. if it is a literal).
-  absl::Status HandleTuplePatternChild(
-      const TuplePattern* tuple_pattern,
-      const TypeAnnotation* tuple_pattern_type, int i,
-      bool use_right_based_index_in_type = false) {
+  absl::Status HandleTuplePatternChild(const TuplePattern* tuple_pattern,
+                                       const TypeAnnotation* tuple_pattern_type,
+                                       int i,
+                                       bool use_right_based_index_in_type) {
     const PatternTree& child = tuple_pattern->members()[i];
     const AstNode* actual_child = ToAstNode(child);
     const TypeAnnotation* element_type = nullptr;
@@ -1098,6 +1095,13 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
 
     std::optional<const NameRef*> child_expr_var =
         table_.GetTypeVariable(actual_child);
+    // A tuple inside a sum payload gets its type from the declared field,
+    // so MakeTuplePatternAnnotation hasn't assigned its children variables.
+    // A nested constructor needs one before it can type its own payload.
+    if (!child_expr_var.has_value() &&
+        std::holds_alternative<SumVariantPayloadPattern*>(child)) {
+      return BindPatternToType(child, element_type);
+    }
     XLS_RETURN_IF_ERROR(actual_child->Accept(this));
     XLS_ASSIGN_OR_RETURN(const NameRef* pattern_child_var,
                          DefineTypeVariable(actual_child, "pattern_child"));

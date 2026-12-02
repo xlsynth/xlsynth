@@ -851,9 +851,18 @@ absl::Status BytecodeInterpreter::EvalAssertWellFormed(
   const auto* sum_type = dynamic_cast<const SumType*>(type);
   XLS_RET_CHECK(sum_type != nullptr);
   XLS_RET_CHECK(!stack_.empty());
-  return GetMatchSumPayloadValues(bytecode, &frames_.back(), *sum_type,
-                                  stack_.PeekOrDie(), {})
-      .status();
+  XLS_RET_CHECK(frames_.back().match_observation().has_value());
+  const InterpValue& subject = stack_.PeekOrDie();
+  XLS_RETURN_IF_ERROR(CheckSemanticObserverStatus(
+      bytecode, internal::ValidateValueShape(subject, *sum_type), "observer"));
+  XLS_ASSIGN_OR_RETURN(internal::EncodedSumView view,
+                       internal::GetEncodedSumView(subject));
+  return CheckSemanticObserverStatus(
+      bytecode,
+      SumTypeEncoding(*sum_type)
+          .GetVariantByTagBits(view.tag.GetBitsOrDie())
+          .status(),
+      "observer");
 }
 
 absl::StatusOr<BytecodeFunction*> BytecodeInterpreter::GetBytecodeFn(
@@ -1335,22 +1344,20 @@ absl::Status BytecodeInterpreter::EvalLt(const Bytecode& bytecode) {
   });
 }
 
-absl::StatusOr<const std::vector<InterpValue>*>
-BytecodeInterpreter::GetMatchSumPayloadValues(
-    const Bytecode& bytecode, Frame* frame, const SumType& sum_type,
-    const InterpValue& value, const std::vector<int64_t>& path) {
-  XLS_RET_CHECK(frame->match_observation().has_value());
-  absl::StatusOr<const std::vector<InterpValue>*> payload_values =
-      frame->match_observation()->GetSumPayloadValues(sum_type, value, path);
-  XLS_RETURN_IF_ERROR(CheckSemanticObserverStatus(
-      bytecode, payload_values.status(), "observer"));
-  return *payload_values;
-}
-
 absl::StatusOr<bool> BytecodeInterpreter::MatchArmEqualsInterpValue(
     const Bytecode& bytecode, Frame* frame, const Bytecode::MatchArmItem& item,
-    const InterpValue& value, std::vector<int64_t>& path) {
+    const InterpValue& value, std::vector<int64_t>& path,
+    absl::optional_ref<const Type> payload_type) {
   using Kind = Bytecode::MatchArmItem::Kind;
+  auto check_ordinary_fields = [&]() -> absl::Status {
+    if (payload_type.has_value()) {
+      return CheckSemanticObserverStatus(
+          bytecode, internal::ValidateMatchBinding(value, *payload_type),
+          "observer");
+    } else {
+      return absl::OkStatus();
+    }
+  };
   auto matches_value =
       [&](const InterpValue& arm_value) -> absl::StatusOr<bool> {
     if (item.value_type() != nullptr) {
@@ -1361,6 +1368,7 @@ absl::StatusOr<bool> BytecodeInterpreter::MatchArmEqualsInterpValue(
           CheckSemanticObserverStatus(bytecode, equal.status(), "observer"));
       return *equal;
     } else {
+      XLS_RETURN_IF_ERROR(check_ordinary_fields());
       return arm_value.Eq(value);
     }
   };
@@ -1397,17 +1405,20 @@ absl::StatusOr<bool> BytecodeInterpreter::MatchArmEqualsInterpValue(
       if (discriminant.Ne(sum_view.tag)) {
         return false;
       }
-      XLS_ASSIGN_OR_RETURN(
-          const std::vector<InterpValue>* payload_values,
-          GetMatchSumPayloadValues(bytecode, frame, *sum_match->sum_type, value,
-                                   path));
-      XLS_RET_CHECK_EQ(sum_match->payload_items.size(), payload_values->size());
-      for (const auto& [member_index, pattern] : sum_match->payload_items) {
-        path.push_back(member_index);
+      XLS_RET_CHECK(frame->match_observation().has_value());
+      auto payload = frame->match_observation()->DecodeSumPayload(
+          *sum_match->sum_type, value, path);
+      XLS_RETURN_IF_ERROR(
+          CheckSemanticObserverStatus(bytecode, payload.status(), "observer"));
+      const SumTypeVariant& variant =
+          sum_match->sum_type->variants().at(sum_match->variant_index);
+      XLS_RET_CHECK_EQ(sum_match->payload_items.size(), (*payload)->size());
+      for (int64_t i = 0; i < sum_match->payload_items.size(); ++i) {
+        path.push_back(i);
         XLS_ASSIGN_OR_RETURN(
-            bool equal,
-            MatchArmEqualsInterpValue(bytecode, frame, pattern,
-                                      payload_values->at(member_index), path));
+            bool equal, MatchArmEqualsInterpValue(
+                            bytecode, frame, sum_match->payload_items[i],
+                            (*payload)->at(i), path, variant.GetMemberType(i)));
         path.pop_back();
         if (!equal) {
           return false;
@@ -1432,6 +1443,7 @@ absl::StatusOr<bool> BytecodeInterpreter::MatchArmEqualsInterpValue(
 
     case Kind::kStore: {
       XLS_ASSIGN_OR_RETURN(Bytecode::SlotIndex slot_index, item.slot_index());
+      XLS_RETURN_IF_ERROR(check_ordinary_fields());
       frame->StoreSlot(slot_index, value);
       return true;
     }
@@ -1443,7 +1455,6 @@ absl::StatusOr<bool> BytecodeInterpreter::MatchArmEqualsInterpValue(
       return true;
 
     case Kind::kTuple: {
-      // Otherwise, we're a tuple. Recurse.
       XLS_ASSIGN_OR_RETURN(auto item_elements, item.tuple_elements());
       XLS_ASSIGN_OR_RETURN(auto* value_elements, value.GetValues());
       if (item_elements.size() != value_elements->size()) {
@@ -1453,13 +1464,19 @@ absl::StatusOr<bool> BytecodeInterpreter::MatchArmEqualsInterpValue(
                          item.ToString(), " vs. ", value.ToString()));
       }
 
-      // We don't have to deal with rest-of-tuple processing because
-      // the matcher will have already handled that.
-      for (int i = 0; i < item_elements.size(); i++) {
+      // Tuple rest positions are already expanded to wildcards. Closed
+      // constants use the same ordered walk for structs and arrays.
+      for (int64_t i = 0; i < item_elements.size(); ++i) {
+        absl::optional_ref<const Type> member_type =
+            payload_type.has_value()
+                ? &Bytecode::MatchArmItem::GetAggregateMemberType(*payload_type,
+                                                                  i)
+                : nullptr;
         path.push_back(i);
-        XLS_ASSIGN_OR_RETURN(bool equal, MatchArmEqualsInterpValue(
-                                             bytecode, frame, item_elements[i],
-                                             value_elements->at(i), path));
+        XLS_ASSIGN_OR_RETURN(bool equal,
+                             MatchArmEqualsInterpValue(
+                                 bytecode, frame, item_elements[i],
+                                 value_elements->at(i), path, member_type));
         path.pop_back();
         if (!equal) {
           return false;
@@ -1491,7 +1508,7 @@ absl::Status BytecodeInterpreter::EvalMatchArm(const Bytecode& bytecode) {
   std::vector<int64_t> path;
   XLS_ASSIGN_OR_RETURN(
       bool equal, MatchArmEqualsInterpValue(bytecode, &frames_.back(), *item,
-                                            matchee, path));
+                                            matchee, path, std::nullopt));
   stack_.Push(InterpValue::MakeBool(equal));
   return absl::OkStatus();
 }
