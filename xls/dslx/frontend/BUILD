@@ -265,6 +265,7 @@ cc_library(
     srcs = ["ast_utils.cc"],
     hdrs = ["ast_utils.h"],
     deps = [
+        ":aggregate_construction",
         ":ast",
         ":ast_node_visitor_with_default",
         ":builtins_metadata",

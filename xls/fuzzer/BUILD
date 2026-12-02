@@ -368,6 +368,7 @@ cc_test(
         ":sample",
         ":sample_cc_proto",
         ":sample_runner",
+        ":sample_summary_cc_proto",
         "//xls/common:xls_gunit_main",
         "//xls/common/file:filesystem",
         "//xls/common/file:temp_directory",
@@ -383,6 +384,7 @@ cc_test(
         "//xls/ir:ir_parser",
         "//xls/ir:value",
         "//xls/simulation:check_simulator",
+        "//xls/tests:testvector_cc_proto",
         "//xls/tools:eval_utils",
         "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/container:flat_hash_map",
@@ -715,6 +717,7 @@ cc_test(
         "//xls/common/file:temp_directory",
         "//xls/common/status:matchers",
         "//xls/common/status:status_macros",
+        "//xls/tests:testvector_cc_proto",
         "@googletest//:gtest",
     ],
 )

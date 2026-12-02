@@ -2738,9 +2738,8 @@ AstGenerator::GenerateRequiredSumParameters(std::vector<Param*>* params) {
             std::get<StructDef*>(ref->type_ref()->type_definition());
       }
       if (payload_struct != nullptr) {
-        // The source runner cannot sign-convert a direct struct parameter.
-        // This template has scalar fields, so construct the struct from those
-        // runtime inputs while retaining its nominal type inside the sum.
+        // Give each scalar field its own input and construct the nominal
+        // struct inside the generated function.
         std::vector<std::pair<std::string, Expr*>> fields;
         for (StructMemberNode* member : payload_struct->members()) {
           fields.emplace_back(

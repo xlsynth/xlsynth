@@ -2552,6 +2552,23 @@ const_assert!(f<u8:3>(4) == u8:4);
       IsOkAndHolds(ResultOf(NonConstMatchPatternWarningSpans, IsEmpty())));
 }
 
+TEST(TypecheckV2Test, NamedSumPatternsWarnOnlyForOuterBindings) {
+  EXPECT_THAT(TypecheckV2(R"(
+enum Pair { Fields { left: u8, right: u8 } }
+fn f(x: Pair, expected: u8) -> bool {
+  let left = u8:7;
+  match x {
+    Pair::Fields { right, left: right } => true,
+    Pair::Fields { right: expected, left } => false,
+    _ => true,
+  }
+}
+)"),
+              IsOkAndHolds(ResultOf(
+                  NonConstMatchPatternWarningSpans,
+                  ElementsAre("fake.x:9:27-9:35", "fake.x:9:37-9:41"))));
+}
+
 TEST(TypecheckV2Test, MatchPatternAgainstBindingFromEnclosingArm) {
   // The tuple introduces y and repeats it within the same pattern. Only
   // the inner match compares against a name from an enclosing arm.
@@ -3353,6 +3370,33 @@ const Y: (u16, (u32, u64)) = (1, const if false {
                         HasNodeWithType("(1, 2)", "(uN[16], uN[32])"),
                         HasNodeWithType("Y", "(uN[16], (uN[32], uN[64]))"),
                         HasNodeWithType("(2, 3)", "(uN[32], uN[64])"))));
+}
+
+TEST(TypecheckV2Test, ConstMatchProjectsPastEmptyUnitPattern) {
+  XLS_EXPECT_OK(TypecheckV2(R"(
+enum Msg { End, Byte(u8) }
+const X = (Msg::End, u32:8);
+const RESULT: u8 = const match X {
+  (Msg::End {}, width) => uN[width]:42,
+  _ => false,
+};
+const_assert!(RESULT == u8:42);
+)"));
+}
+
+TEST(TypecheckV2Test, ConstMatchRepeatedNamesBelongToTheSelectedArm) {
+  // Only the second comparison succeeds. Its binding supplies the result
+  // width, and the untaken arms have incompatible result types.
+  XLS_EXPECT_OK(TypecheckV2(R"(
+enum Message { Data { left: (u32, u32), right: u32 } }
+const X = Message::Data { left: (u32:5, u32:8), right: u32:8 };
+const RESULT: u8 = const match X {
+  Message::Data { right: n, left: (n, _) } => u16:0,
+  Message::Data { right: n, left: (_, n) } => uN[n]:42,
+  _ => false,
+};
+const_assert!(RESULT == u8:42);
+)"));
 }
 
 TEST(TypecheckV2Test, ConstMatchTopDownTypeInferenceAndPatternBindings) {

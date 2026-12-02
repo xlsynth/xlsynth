@@ -577,13 +577,23 @@ and tokens cannot be stored inside sum payloads, including through nested
 tuples, arrays, or structs; those payloads must have a finite packed value
 representation.
 
-Sum equality compares the selected constructor and active payload, not unused
-slot bits. Both operands must have the same nominal sum definition and the same
-instantiated value/type arguments. Constructor formatting is semantic, for
-example `Message::Request(u8:42)`, instead of exposing its tag/payload tuple.
-Interpreted equality rejects an undeclared constructor tag. In lowered
-hardware, equal undeclared tags are compared using the final constructor's
-payload shape; different tags remain unequal.
+Two sums can be compared when they have the same nominal sum definition and
+the same instantiated value and type arguments. In both source interpretation
+and hardware, `==` compares their tag bits first.
+
+-   Different tags give `false`, even if both tags are invalid.
+-   If both tags name the same constructor, compare its active fields
+    recursively. Ignore unused bits in the payload slot.
+-   If the tags are equal and name no constructor, the tag is invalid.
+    Return `true` regardless of the payload bits.
+
+For `Message`, tag 2 is invalid. The raw values (tag 2, payload 1) and
+(tag 2, payload 2) compare equal. Each keeps its original bits. This also
+applies to sums inside tuples, arrays, structs, and other sums. An active numeric
+enum field compares by its bits. `!=` negates `==`. The builtins `assert_eq`
+and `assert_ne` use those same comparisons.
+
+Constructor formatting displays values such as `Message::Request(u8:42)`.
 
 Matching, equality, formatting, and tracing do not rewrite the observed value.
 An outer constructor can wrap an existing malformed inner sum without inspecting
@@ -591,21 +601,23 @@ its tag. Matching `Wrapped(_)`, or binding and returning the inner sum, leaves
 the inner tag unchecked. A nested constructor pattern compares the inner tag
 with the named constructor's tag. An undeclared tag fails that comparison and
 the next ordinary pattern can still match. To check the inner tag for validity,
-bind the child in the outer pattern, for example `Outer::Wrap(inner)`. Write
+bind the child in the outer pattern, for example `Outer::Wrapped(inner)`. Write
 a second `match inner` inside that arm. The inner tag is now the outermost
-tag of the second match, which checks its validity. Typed
-source-domain validation remains strict about malformed active nested tags,
-while nonzero inactive padding under a declared tag is valid. Ordinary numeric
-enum validation and raw-value equality and hashing are unchanged.
+tag of the second match. In source interpretation, an invalid outer tag
+causes an error before any arm runs.
+
+The typed argument parser rejects undeclared tags in active fields and
+accepts nonzero inactive padding. The evaluator also accepts raw inputs
+with the correct shape and bit widths. For those inputs, the operation
+being evaluated determines which tags it checks.
 
 In an ordinary `match`, a named compile-time constant denoting a fully
 specified sum value matches exactly like its constructors and payload values
 written out as a pattern. The rule depends on the constant's value, including
 when the value is computed or the constant's name is module-qualified.
-A pattern that refers to a previously bound runtime value uses equality
-instead. Source interpretation of equality checks both complete active values
-for malformed tags, even when their outer tags differ. See the example under
-[`match`](#match-expression).
+If a pattern refers to an existing runtime value of a sum type or an
+aggregate containing a sum, compare that value with the corresponding part
+of the subject using `==`. See `accepts` under [`match`](#match-expression).
 
 In the DSLX bytecode interpreter, `trace!`, `trace_fmt!`, and `vtrace_fmt!`
 display constructor names as `Type::Constructor`, including those nested in
@@ -1670,8 +1682,8 @@ Comparison expressions require operands of the same type and return `bool`
 builtins support bits and enums. They also support arrays, tuples, and ordinary
 structs when the element type or every member type supports equality,
 recursively. Semantic sums support equality when every variant's payload
-members support equality. Comparing two sum values checks their tags and the
-active variant's payload.
+members support equality. See [Semantic Sum Types](#semantic-sum-types)
+for the rules about invalid tags and inactive payload bits.
 
 Ordering operators (`<`, `<=`, `>`, `>=`) require bits-typed operands. To
 order numeric enum values, cast both operands to the enum's underlying integer
@@ -1808,13 +1820,6 @@ fn is_wrapped(x: Outer) -> bool {
         EMPTY => false,
     }
 }
-
-fn accepts(flag: bool, x: Outer, expected: Outer) -> bool {
-    match (flag, x) {
-        (true, _) | (_, expected) => true,
-        _ => false,
-    }
-}
 ```
 
 `SMALL_FIVE` matches `Wrapped` containing `Small(5)`. For example, the raw
@@ -1832,51 +1837,79 @@ For every subject type, an ordinary match tries arms from top to bottom and
 pattern selects its arm. If testing a pattern reports a source interpretation
 error, evaluation stops at that error.
 
-In `accepts`, the subject is a tuple. When `flag` is true, `(true, _)` matches
-and the function returns true without testing `(_, expected)`. When `flag`
-is false, the second alternative compares `x` with the runtime argument
-`expected`. With the malformed `x` above, that comparison reports a source
-interpretation error. Evaluation stops before the final wildcard. Writing
-the two alternatives as separate arms with the same body gives the same
-result in each case.
+The following example uses `Outer` from above. The name `expected` refers to
+the function parameter. This use of an outer name as a pattern triggers the
+`non_const_match_pattern` warning described above.
 
-A sum constructor pattern is fully specified when its constructors, literals,
-and compile-time constants determine the entire value. A pattern that binds
-a name, uses a wildcard, or compares a field with a runtime value is open,
-even if it lists every field. An open pattern matches named fields in the
-order written in the pattern. The constructor declaration determines where
-each field is stored in the packed value.
-
-```dslx
-enum Message {
-    Pair { left: u8, right: u8 },
-}
-
-fn fields_equal(x: Message) -> bool {
-    match x {
-        Message::Pair { right: n, left: n } => true,
+```dslx-snippet
+fn accepts(flag: bool, x: Outer, expected: Outer) -> bool {
+    match (flag, x) {
+        (true, _) | (_, expected) => true,
         _ => false,
     }
 }
 ```
 
-Here the first `n` binds the value of `right`. The second `n` compares
-`left` with that value. The function returns true for `left: 7, right: 7`
-and false for `left: 7, right: 9`.
+In `accepts`, the subject is a tuple. When `flag` is true, `(true, _)` matches
+and the function returns true without testing `(_, expected)`. When `flag`
+is false, the second alternative compares `x` with the runtime argument
+`expected`. For the `Wrapped` input above with invalid inner tag 3, the function
+returns true if `expected` is also `Wrapped` with inner tag 3, regardless of the
+inner payload. If `expected` is `SMALL_FIVE`, the inner tags differ, so the
+final wildcard returns false. Writing the two alternatives as separate arms
+with the same body gives the same results.
 
-At match entry for a sum subject, the source interpreter opens the active
-payload and checks its ordinary numeric enum values before testing any
-field patterns. When a nested constructor pattern matches its tag, the
-interpreter opens that constructor's payload and makes the same checks.
-Once the payload is open, a fully specified sum constructor pattern tests
-named fields in declaration order and stops at the first mismatch or source
+A sum constructor pattern is fully specified when its constructors, literals,
+and compile-time constants determine the entire value. A pattern that binds
+a name, uses a wildcard, or compares a field with a runtime value is open,
+even if it lists every field.
+
+For both kinds of pattern, visit named constructor fields in declaration
+order. Complete each nested pattern before moving to the next field. The
+first occurrence of an unbound name in that order binds the entire value.
+Later occurrences compare against it. Stop at the first mismatch or source
 error.
-For example, `Message::Pair { right: u8:9, left: u8:7 }` tests `left`
-first because `Pair` declares it first. If `left` differs from 7, the
-pattern skips `right`.
 
-The distinction also matters when a constant names a tuple inside a sum
-constructor. Using `Inner` from the example above, declare:
+```dslx
+enum Item : u2 {
+    Byte(u8) = 0,
+    End = 1,
+}
+
+enum Message : u2 {
+    Pair { left: Item, right: Item } = 0,
+    Unit = 1,
+}
+
+fn pick(x: Message) -> Item {
+    match x {
+        Message::Pair { right: n, left: n } => n,
+        _ => Item::End,
+    }
+}
+```
+
+`Pair` declares `left` first, so `pick` binds `n` to `left` and compares
+`right` with it. Suppose both fields have invalid tag 3, with payload 1
+on the left and 2 on the right. They compare equal, so the arm returns
+the exact bits of `left` (tag 3, payload 1). Writing `left: n` first in
+the pattern gives the same result.
+
+At entry to a sum match, source interpretation checks the outer tag for
+validity. A nested constructor pattern tests whether its tag names the
+specified constructor. An invalid nested tag fails that test. To check the
+nested tag for validity, bind the child and use a separate `match` on it
+inside the arm.
+
+Source interpretation checks an ordinary numeric enum field exposed by a
+sum when a pattern binds the field or tests it against a literal or an
+existing enum value. An undeclared enum code causes a source error at
+that point. A wildcard or an earlier mismatch skips the field. Comparing
+the two enclosing sums with `==` compares active enum bits directly.
+
+A fully specified constructor pattern expands a tuple constant into its
+component patterns. An open constructor pattern compares the tuple as a
+value. This example uses `Inner` from the definition of `SMALL_FIVE`.
 
 ```dslx-snippet
 enum Packet {
@@ -1885,14 +1918,15 @@ enum Packet {
 const PAIR = (Inner::Small(u4:5), true);
 ```
 
-Consider a `Both` input whose `Inner` tag is undeclared and whose two
-booleans are true. The fully specified pattern `Packet::Both(PAIR, true)`
-matches like `Packet::Both((Inner::Small(u4:5), true), true)`: the inner
-tag differs from `Small`, so the pattern fails to match. In the open
-pattern `Packet::Both(PAIR, _)`, `PAIR` compares the input tuple with the
-constant using ordinary equality. That comparison reports a source error
-for the undeclared inner tag, just as a standalone `PAIR` tuple pattern
-would.
+Consider a `Both` input whose `Inner` tag is invalid and whose two booleans
+are true. Both of the following patterns miss that input.
+
+-   The fully specified pattern `Packet::Both(PAIR, true)` tests the same
+    fields as `Packet::Both((Inner::Small(u4:5), true), true)`. The inner
+    tag differs from the tag for `Small`.
+-   In the open pattern `Packet::Both(PAIR, _)`, `PAIR` compares the input
+    tuple with the constant using `==`. The different inner tags make the
+    tuples unequal.
 
 Named constant matching also works with nested tuples; for example:
 
@@ -1913,7 +1947,7 @@ Here we use a "catch all" wildcard pattern in the last `match` arm to ensure the
 
 A wildcard is required only when the preceding patterns do not cover every
 possible value. A match over a semantic sum may omit `_` once the ordinary
-patterns cover every valid value, as in the `Message` example above. Numeric
+patterns cover every valid value, as in `is_wrapped` above. Numeric
 enums may likewise omit `_` when their declared values are covered. Aliases
 for the same numeric value count as one case.
 
@@ -1943,13 +1977,20 @@ reads the payload bits specified by the constructors written in that pattern,
 even when the input tags differ.
 
 ```dslx
-enum Inner: u2 { A(u4) = 0, B = 1, }
-enum Outer: u2 { Wrap(Inner) = 0, Unit = 1, }
+enum Inner : u2 {
+    A(u4) = 0,
+    B = 1,
+}
+
+enum Outer : u2 {
+    Wrap(Inner) = 0,
+    Unit = 1,
+}
 
 fn payload_or_zero(x: Outer) -> u4 {
     match x {
-        Outer::Unit              => u4:0b0000,
-        Outer::Wrap(Inner::B)    => u4:0b0000,
+        Outer::Unit => u4:0b0000,
+        Outer::Wrap(Inner::B) => u4:0b0000,
         Outer::Wrap(Inner::A(n)) => n,
     }
 }

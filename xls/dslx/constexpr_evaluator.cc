@@ -45,6 +45,7 @@
 #include "xls/dslx/bytecode/frame.h"
 #include "xls/dslx/errors.h"
 #include "xls/dslx/frontend/ast.h"
+#include "xls/dslx/frontend/ast_utils.h"
 #include "xls/dslx/frontend/module.h"
 #include "xls/dslx/frontend/pos.h"
 #include "xls/dslx/import_data.h"
@@ -688,10 +689,9 @@ absl::StatusOr<ConstexprEnvData> MakeConstexprEnv(
   }
 
   // Collect all the freevars that are constexpr.
-  FreeVariables freevars = GetFreeVariablesByPos(node);
+  XLS_ASSIGN_OR_RETURN(FreeVariables freevars, CollectFreeVariables(node));
   VLOG(5) << absl::StreamFormat("free variables for `%s`: %s", node->ToString(),
                                 freevars.ToString());
-  freevars = freevars.DropBuiltinDefs();
 
   // Keep track of which name references we could not resolve to be constexpr.
   absl::flat_hash_set<const NameRef*> non_constexpr;

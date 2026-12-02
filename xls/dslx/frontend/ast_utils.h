@@ -42,9 +42,29 @@ namespace xls::dslx {
 // value. A let-bound value can fold at compile time and still match by equality.
 bool IsConstantPatternReference(const NameRef& ref);
 
-// Visits the immediate members of a typechecked constructor pattern in written
-// order, so bindings precede their uses. The index identifies the member in
-// the variant declaration, regardless of where its name appears in the pattern.
+// A local name binds at its first occurrence in matching order. All occurrences
+// share the parser's lexical NameDef, which can appear later in that order.
+struct PatternBinding {
+  const NameDef* name_def;
+  bool is_binding;
+};
+
+// Create once per whole pattern, then visit its leaves in matching order
+// (depth first, with named fields in declaration order).
+class PatternBindings {
+ public:
+  explicit PatternBindings(const PatternTree& pattern);
+
+  // Records an occurrence of a local name. Outer references and other nodes
+  // have no local binding and return nullopt.
+  std::optional<PatternBinding> Visit(const AstNode* node);
+
+ private:
+  absl::flat_hash_map<const NameDef*, bool> bound_;
+};
+
+// Visits the immediate members of a typechecked constructor pattern in
+// declaration order, passing the declared member index to the visitor.
 absl::Status ForEachSumPayloadSubpattern(
     const SumVariantPayloadPattern& pattern, const SumVariant& variant,
     absl::FunctionRef<absl::Status(const PatternTree&, int64_t)> visit);
@@ -251,6 +271,10 @@ absl::StatusOr<absl::flat_hash_set<const NameDef*>> CollectNameDefsUnder(
 
 absl::StatusOr<std::vector<const AstNode*>> CollectUnder(const AstNode* root,
                                                          bool want_types);
+
+// Collect references to non-builtin names defined outside this subtree.
+// Local bindings in separate match arms can have the same spelling.
+absl::StatusOr<FreeVariables> CollectFreeVariables(const AstNode* root);
 
 // Collects NameDefs referred to by NameRefs under "root".
 absl::StatusOr<std::vector<std::pair<const NameRef*, const NameDef*>>>

@@ -1211,18 +1211,21 @@ class ConstantCollectorImpl : public ConstantCollector {
     // Note: it's only legal for an arm to have multiple patterns if none of
     // the patterns have a `NameDef`.
     if (match->arms()[arm_id]->patterns().size() == 1) {
+      const PatternTree& pattern = match->arms()[arm_id]->patterns().front();
+      PatternBindings pattern_bindings(pattern);
       const auto note_members =
           [&](AstNode* pattern_node, TypeOrAnnotation _,
               std::optional<InterpValue> const_expr) -> absl::Status {
-        if (const_expr.has_value() &&
-            pattern_node->kind() == AstNodeKind::kNameDef) {
-          type_info->NoteConstExpr(pattern_node, *const_expr);
+        if (const_expr.has_value()) {
+          if (auto binding = pattern_bindings.Visit(pattern_node);
+              binding.has_value() && binding->is_binding) {
+            type_info->NoteConstExpr(binding->name_def, *const_expr);
+          }
         }
         return absl::OkStatus();
       };
-      XLS_RETURN_IF_ERROR(
-          MatchPatternToType(note_members, match->arms()[arm_id]->patterns()[0],
-                             *matched_type, file_table_, matched_val));
+      XLS_RETURN_IF_ERROR(MatchPatternToType(
+          note_members, pattern, *matched_type, file_table_, matched_val));
     }
     return absl::OkStatus();
   }

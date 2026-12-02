@@ -461,14 +461,18 @@ absl::Status MatchPatternToType(
     XLS_ASSIGN_OR_RETURN(SumTypeEncoding::VariantInfo variant,
                          SumTypeEncoding(sum_type).GetVariant(
                              (*constructor)->constructor_ref()->attr()));
-    XLS_ASSIGN_OR_RETURN(std::vector<InterpValue> members,
-                         GetSumPayloadValues(sum_type, *constexpr_value));
+    // Selection already checked the reached fields. Projecting bindings must
+    // not validate ordinary enum values in ignored fields.
+    internal::MatchValueObservation observation;
+    XLS_ASSIGN_OR_RETURN(
+        const std::vector<InterpValue>* members,
+        observation.DecodeSumPayload(sum_type, *constexpr_value, /*path=*/{}));
     return ForEachSumPayloadSubpattern(
         **constructor, variant.variant->variant(),
         [&](const PatternTree& member, int64_t index) {
           return MatchPatternToType(process_pattern_node, member,
                                     &variant.variant->GetMemberType(index),
-                                    file_table, members.at(index));
+                                    file_table, members->at(index));
         });
   } else if (!std::holds_alternative<TuplePattern*>(pattern)) {
     XLS_RETURN_IF_ERROR(

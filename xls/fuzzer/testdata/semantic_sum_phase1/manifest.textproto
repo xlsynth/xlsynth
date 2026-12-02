@@ -118,6 +118,7 @@ seeds {
   relative_path: "raw_boundary/enum_payload_sum_module.x"
   outcome: SEMANTIC_SUM_SEED_OUTCOME_SHOULD_PASS
   sample_args: "(bits[2]:0x1, (bits[16]:0x1))"
+  sample_args: "(bits[2]:0x3, (bits[16]:0x2))"
   raw_ir_value_text: "(bits[2]:0x1, (bits[16]:0x1))"
 }
 seeds {

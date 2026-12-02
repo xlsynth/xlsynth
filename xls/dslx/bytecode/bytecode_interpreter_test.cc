@@ -394,11 +394,11 @@ TEST_F(BytecodeInterpreterTest,
   auto a = [&](uint64_t payload) {
     return Item::MakeSum(
         &sum_type, /*variant_index=*/0,
-        {{0, Item::MakeInterpValue(InterpValue::MakeUBits(8, payload))}});
+        {Item::MakeInterpValue(InterpValue::MakeUBits(8, payload))});
   };
   auto b = Item::MakeSum(
       &sum_type, /*variant_index=*/1,
-      {{0, Item::MakeInterpValue(InterpValue::MakeUBits(16, 0xcafe))}});
+      {Item::MakeInterpValue(InterpValue::MakeUBits(16, 0xcafe))});
 
   EXPECT_THAT(matches(MakePackedBytecodeSum(2, 0xffa5), a(0xa5)),
               IsOkAndHolds(InterpValue::MakeBool(true)));
@@ -424,7 +424,7 @@ TEST_F(BytecodeInterpreterTest,
   const InterpValue invalid = MakePackedBytecodeSum(3, 0);
   auto a = [&] {
     return Item::MakeSum(&sum_type, /*variant_index=*/0,
-                         {{0, Item::MakeWildcard()}});
+                         {Item::MakeWildcard()});
   };
   auto matches = [&](std::vector<Item> items) {
     std::vector<Bytecode> bytecodes;
@@ -478,7 +478,7 @@ TEST_F(BytecodeInterpreterTest,
 }
 
 TEST_F(BytecodeInterpreterTest,
-       HandwrittenTypedEqualityRejectsEitherMalformedNestedOperand) {
+       HandwrittenTypedEqualityComparesNestedTagsInEitherOrder) {
   Module module("test", /*fs_path=*/std::nullopt, import_data_->file_table());
   SumType sum_type = MakeSparseBytecodeSumType(module);
   auto tuple_type =
@@ -486,12 +486,10 @@ TEST_F(BytecodeInterpreterTest,
   const InterpValue valid = InterpValue::MakeTuple(
       {InterpValue::MakeBool(false), MakePackedBytecodeSum(2, 0xa5)});
   const InterpValue invalid = InterpValue::MakeTuple(
-      {InterpValue::MakeBool(true), MakePackedBytecodeSum(3, 0)});
+      {InterpValue::MakeBool(false), MakePackedBytecodeSum(3, 0xa5)});
   for (Bytecode::Op op : {Bytecode::Op::kEq, Bytecode::Op::kNe}) {
-    const char* operation = op == Bytecode::Op::kEq ? "Semantic sum equality"
-                                                    : "Semantic sum inequality";
+    SCOPED_TRACE(static_cast<int>(op));
     for (bool invalid_on_left : {false, true}) {
-      SCOPED_TRACE(operation);
       SCOPED_TRACE(invalid_on_left);
       std::vector<Bytecode> bytecodes;
       bytecodes.push_back(
@@ -501,9 +499,7 @@ TEST_F(BytecodeInterpreterTest,
       bytecodes.emplace_back(kFakeSpan, op, tuple_type->CloneToUnique());
       EXPECT_THAT(
           InterpretHandwrittenBytecode(*import_data_, std::move(bytecodes)),
-          StatusIs(absl::StatusCode::kInternal,
-                   testing::AllOf(HasSubstr(operation),
-                                  HasSubstr("No variant with tag bits"))));
+          IsOkAndHolds(InterpValue::MakeBool(op == Bytecode::Op::kNe)));
     }
   }
 }
@@ -551,13 +547,15 @@ TEST_F(BytecodeInterpreterTest,
     EXPECT_THAT(matches(load, clean, invalid, &sum_type,
                         /*reach_constant=*/false),
                 IsOkAndHolds(InterpValue::MakeBool(false)));
+    EXPECT_THAT(matches(load, MakePackedBytecodeSum(3, 1), invalid, &sum_type,
+                        /*reach_constant=*/true),
+                IsOkAndHolds(InterpValue::MakeBool(true)));
     for (bool invalid_constant : {false, true}) {
       SCOPED_TRACE(invalid_constant);
       EXPECT_THAT(matches(load, invalid_constant ? invalid : clean,
                           invalid_constant ? clean : invalid, &sum_type,
                           /*reach_constant=*/true),
-                  StatusIs(absl::StatusCode::kInternal,
-                           HasSubstr("No variant with tag bits")));
+                  IsOkAndHolds(InterpValue::MakeBool(false)));
     }
   }
 }
@@ -1415,7 +1413,10 @@ fn f(x: Choice, y: Choice) { assert_ne(x, y) }
   const InterpValue lhs = MakePackedBytecodeSum(2, 0x00a5);
   EXPECT_THAT(Interpret(kProgram, "f", {lhs, MakePackedBytecodeSum(2, 0xffa5)})
                   .status(),
-              StatusIs(absl::StatusCode::kInternal, HasSubstr("were equal")));
+              StatusIs(absl::StatusCode::kInternal,
+                       AllOf(HasSubstr("were equal"),
+                             HasSubstr("lhs: Choice::Narrow(u8:165)"),
+                             HasSubstr("rhs: Choice::Narrow(u8:165)"))));
   EXPECT_THAT(Interpret(kProgram, "f", {lhs, MakePackedBytecodeSum(2, 0xffa4)}),
               IsOkAndHolds(InterpValue::MakeUnit()));
 }
@@ -4225,29 +4226,114 @@ TEST_F(BytecodeInterpreterTest, SemanticSumTransportPreservesInheritedBits) {
   }
 }
 
-TEST_F(BytecodeInterpreterTest, NamedPayloadPatternsBindInWrittenOrder) {
+InterpValue MakeByteOrEnd(int64_t tag, int64_t payload) {
+  return internal::CreateEncodedSumTuple(InterpValue::MakeUBits(2, tag),
+                                         InterpValue::MakeU8(payload));
+}
+
+TEST_F(BytecodeInterpreterTest, GenericEqualityUsesEachConcreteType) {
   constexpr std::string_view kProgram = R"(
-enum Inner: u2 { Pair { left: u4, right: u4 } = 0 }
-enum Outer: u2 { Wrap(Inner) = 0, Unit = 1 }
-fn f(x: Outer) -> (u4, u4) {
-  let reversed = match x {
-    Outer::Wrap(Inner::Pair { right: n, left: n }) => n,
-    _ => u4:0,
-  };
-  let declared = match x {
-    Outer::Wrap(Inner::Pair { left: n, right: n }) => n,
-    _ => u4:0,
-  };
-  (reversed, declared)
+#![feature(generics)]
+enum Inner: u2 { Byte(u8) = 0, End = 1 }
+enum Reversed: u2 { End = 1, Byte(u8) = 0 }
+enum Outer { Wrap(Inner), Unit }
+fn compare<T: type>(x: T, y: T) -> (bool, bool, T, T) {
+  (x == y, x != y, x, y)
+}
+fn main(x: Inner, y: Inner, a: Reversed, b: Reversed, p: u8, q: u8)
+    -> ((bool, bool, u8, u8), (bool, bool, Inner, Inner),
+        (bool, bool, Reversed, Reversed), (bool, bool, bool, bool, bool, bool)) {
+  let left = Outer::Wrap(x);
+  let right = Outer::Wrap(y);
+  let in_pattern = match left { Outer::Wrap(y) => true, _ => false };
+  let in_body = match left { Outer::Wrap(child) => child == y, _ => false };
+  (compare(p, q), compare(x, y), compare(a, b),
+   (left == right, left != right, [(x,)] == [(y,)], [(x,)] != [(y,)],
+    in_pattern, in_body))
 }
 )";
-  for (auto [payload, expected] : {std::pair{0xaa, 10}, std::pair{0x3a, 0}}) {
-    const InterpValue x = InterpValue::MakeTuple(
-        {InterpValue::MakeUBits(2, 0),
-         InterpValue::MakeTuple({InterpValue::MakeUBits(10, payload)})});
-    const InterpValue result = InterpValue::MakeUBits(4, expected);
-    EXPECT_THAT(Interpret(kProgram, "f", {x}),
-                IsOkAndHolds(InterpValue::MakeTuple({result, result})));
+  XLS_ASSERT_OK_AND_ASSIGN(TypecheckedModule tm, ParseAndTypecheckOrPrintError(
+                                                     kProgram, &*import_data_));
+  XLS_ASSERT_OK_AND_ASSIGN(Function * main,
+                           tm.module->GetMemberOrError<Function>("main"));
+  XLS_ASSERT_OK_AND_ASSIGN(
+      auto bytecode, BytecodeEmitter::Emit(&*import_data_, tm.type_info, *main,
+                                           ParametricEnv()));
+  for (int64_t lhs_tag = 0; lhs_tag < 4; ++lhs_tag) {
+    for (int64_t rhs_tag = 0; rhs_tag < 4; ++rhs_tag) {
+      for (int64_t payload : {1, 2}) {
+        SCOPED_TRACE(lhs_tag);
+        SCOPED_TRACE(rhs_tag);
+        SCOPED_TRACE(payload);
+        const InterpValue x = MakeByteOrEnd(lhs_tag, 1);
+        const InterpValue y = MakeByteOrEnd(rhs_tag, payload);
+        const InterpValue p = InterpValue::MakeU8(1);
+        const InterpValue q = InterpValue::MakeU8(payload);
+        const bool equal = lhs_tag == rhs_tag && (lhs_tag != 0 || payload == 1);
+        const InterpValue eq = InterpValue::MakeBool(equal);
+        const InterpValue ne = InterpValue::MakeBool(!equal);
+        const InterpValue sums = InterpValue::MakeTuple({eq, ne, x, y});
+        const InterpValue bytes =
+            InterpValue::MakeTuple({InterpValue::MakeBool(payload == 1),
+                                    InterpValue::MakeBool(payload != 1), p, q});
+        EXPECT_THAT(BytecodeInterpreter::Interpret(
+                        &*import_data_, bytecode.get(), {x, y, x, y, p, q}),
+                    IsOkAndHolds(InterpValue::MakeTuple(
+                        {bytes, sums, sums,
+                         InterpValue::MakeTuple({eq, ne, eq, ne, eq, eq})})));
+      }
+    }
+  }
+}
+
+TEST_F(BytecodeInterpreterTest, NamedPayloadPatternsBindInDeclarationOrder) {
+  constexpr std::string_view kProgram = R"(
+enum Inner: u2 { Byte(u8) = 0, End = 1 }
+enum Message {
+  Pair { left: Inner, right: Inner },
+  Nested { first: (bool, u8, Inner), last: Inner },
+}
+type Alias = Message;
+fn pick(x: Message) -> Inner {
+  match x {
+    Message::Pair { right: n, left: n } => n,
+    Message::Nested { last: n, first: (true, .., n) } => n,
+    _ => Inner::End,
+  }
+}
+fn main(a: Inner, b: Inner) -> (Inner, Inner, Inner, Inner, Inner) {
+  let pair = Message::Pair { left: a, right: b };
+  let declared = match pair {
+    Message::Pair { left: n, right: n } => n,
+    _ => Inner::End,
+  };
+  let shorthand = if let Alias::Pair { right, left: right } = pair {
+    right
+  } else {
+    Inner::End
+  };
+  let nested = Message::Nested { last: b, first: (true, u8:42, a) };
+  let expected = b;
+  let prebound = match pair {
+    Message::Pair { right: expected, left: expected } => expected,
+    _ => Inner::End,
+  };
+  (declared, pick(pair), shorthand, pick(nested), prebound)
+}
+)";
+  for (const auto& [left, right, matches] :
+       {std::tuple{MakeByteOrEnd(0, 7), MakeByteOrEnd(0, 7), true},
+        std::tuple{MakeByteOrEnd(0, 7), MakeByteOrEnd(0, 9), false},
+        std::tuple{MakeByteOrEnd(1, 1), MakeByteOrEnd(1, 2), true},
+        std::tuple{MakeByteOrEnd(3, 1), MakeByteOrEnd(3, 2), true},
+        std::tuple{MakeByteOrEnd(3, 1), MakeByteOrEnd(2, 1), false}}) {
+    // DSLX equality cannot distinguish the two possible bindings on success.
+    const InterpValue fallback = MakeByteOrEnd(1, 0);
+    const InterpValue result = matches ? left : fallback;
+    EXPECT_THAT(
+        Interpret(kProgram, "main", {left, right}),
+        IsOkAndHolds(InterpValue::MakeTuple(
+            {result, result, result, result, matches ? right : fallback})));
   }
 }
 
@@ -4432,7 +4518,8 @@ fn module_constant(x: Outer) -> bool {
 )";
   for (std::string_view function : {"named", "loaded", "module_constant"}) {
     for (int64_t tag : {0, 1}) {
-      SCOPED_TRACE(absl::StrCat(function, " tag=", tag));
+      SCOPED_TRACE(function);
+      SCOPED_TRACE(tag);
       ImportData import_data = CreateImportDataForTest();
       XLS_ASSERT_OK(
           ParseAndTypecheck(kImported, "imported.x", "imported", &import_data));
@@ -4441,15 +4528,9 @@ fn module_constant(x: Outer) -> bool {
            InterpValue::MakeTuple({InterpValue::MakeUBits(10, 0x3e5)})});
       const auto result = Interpret(kProgram, function, {incoming},
                                     BytecodeInterpreterOptions(), &import_data);
-      // EMPTY needs only the outer tag. Comparing the let binding also
-      // observes the malformed Inner when Wrapped is active.
-      if (tag == 1 && function == "loaded") {
-        EXPECT_THAT(result, StatusIs(absl::StatusCode::kInternal,
-                                     HasSubstr("malformed value")));
-      } else {
-        EXPECT_THAT(result, IsOkAndHolds(InterpValue::MakeBool(
-                                tag == 0 && function != "loaded")));
-      }
+      // The let binding requires both Wrapped and an inner Small tag.
+      EXPECT_THAT(result, IsOkAndHolds(InterpValue::MakeBool(
+                              tag == 0 && function != "loaded")));
     }
   }
 }
@@ -4500,7 +4581,7 @@ fn main(x: Outer) -> (u32, Outer) {
       IsOkAndHolds(InterpValue::MakeTuple({InterpValue::MakeU32(12), dirty})));
 }
 
-TEST_F(BytecodeInterpreterTest, SemanticSumConstantObservationErrorOrder) {
+TEST_F(BytecodeInterpreterTest, SemanticSumPatternsStopAtFirstMismatch) {
   constexpr std::string_view kProgram = R"(
 enum Code: u2 { Valid = 0 }
 enum Inner: u2 { Small(u4) = 0, Big(u8) = 1 }
@@ -4508,14 +4589,12 @@ enum Outer: u1 { Other(u1) = 0, Wrap(Inner, Code) = 1 }
 const OTHER = Outer::Other(u1:0);
 const EXPECTED = (true, OTHER);
 fn ordered(x: Outer) -> bool {
-  // Tuple wrapping avoids the match-entry shallow check on Outer itself.
   match (false, x) { EXPECTED => true, _ => false }
 }
 fn first_constructor(x: Outer) -> bool {
   match x { Outer::Wrap(_, _) => true, OTHER => false, _ => false }
 }
 fn alternatives(x: Outer, take_first: bool) -> bool {
-  // Comparing this let binding would observe the malformed Inner.
   let other = OTHER;
   match (x, take_first) {
     (Outer::Wrap(_, _), true) | (other, _) => true,
@@ -4529,23 +4608,18 @@ fn alternatives(x: Outer, take_first: bool) -> bool {
         InterpValue::MakeUBits(12, (inner_tag << 10) | code));
   };
   const InterpValue invalid_scrutinee = raw(3, 0);
-  // Both a bad inner sum and a later bad enum exist. The full validator must
-  // report the inner tag first, including after an unequal outer tag.
-  EXPECT_THAT(
-      Interpret(kProgram, "ordered", {raw(3, 3)}),
-      StatusIs(absl::StatusCode::kInternal, HasSubstr("in sum `Inner`")));
+  EXPECT_THAT(Interpret(kProgram, "ordered", {raw(3, 3)}),
+              IsOkAndHolds(InterpValue::MakeBool(false)));
   EXPECT_THAT(Interpret(kProgram, "first_constructor", {invalid_scrutinee}),
               IsOkAndHolds(InterpValue::MakeBool(true)));
   EXPECT_THAT(Interpret(kProgram, "alternatives",
                         {invalid_scrutinee, InterpValue::MakeBool(true)}),
               IsOkAndHolds(InterpValue::MakeBool(true)));
-  EXPECT_THAT(
-      Interpret(kProgram, "alternatives",
-                {invalid_scrutinee, InterpValue::MakeBool(false)}),
-      StatusIs(absl::StatusCode::kInternal, HasSubstr("in sum `Inner`")));
-  EXPECT_THAT(
-      Interpret(kProgram, "ordered", {invalid_scrutinee}),
-      StatusIs(absl::StatusCode::kInternal, HasSubstr("in sum `Inner`")));
+  EXPECT_THAT(Interpret(kProgram, "alternatives",
+                        {invalid_scrutinee, InterpValue::MakeBool(false)}),
+              IsOkAndHolds(InterpValue::MakeBool(false)));
+  EXPECT_THAT(Interpret(kProgram, "ordered", {invalid_scrutinee}),
+              IsOkAndHolds(InterpValue::MakeBool(false)));
 }
 
 TEST_F(BytecodeInterpreterTest, SemanticSumNestedPatternAndMatchEntry) {
@@ -4565,9 +4639,9 @@ fn nested_match(x: Outer) -> bool {
 fn matching_payload(x: Outer) -> bool {
   match x { Outer::Wrap(Inner::Carry(code)) => code == Code::Valid, _ => false }
 }
-fn alternatives(x: Outer) -> bool {
-  match (x, false) {
-    (Outer::Wrap(_), false) | (Outer::Wrap(Inner::Empty), true) => true,
+fn alternatives(x: Outer, skip: bool) -> bool {
+  match (x, skip) {
+    (Outer::Wrap(_), true) | (Outer::Wrap(Inner::Carry(Code::Valid)), _) => true,
     _ => false,
   }
 }
@@ -4583,26 +4657,29 @@ fn ignore(x: Outer) -> bool {
          InterpValue::MakeTuple({InterpValue::MakeUBits(16, inner)})});
     EXPECT_THAT(Interpret(kProgram, "ignore", {incoming}),
                 IsOkAndHolds(InterpValue::MakeBool(true)));
-    for (std::string_view function : {"nested_pattern", "alternatives"}) {
-      SCOPED_TRACE(function);
-      EXPECT_THAT(Interpret(kProgram, function, {incoming}),
-                  IsOkAndHolds(InterpValue::MakeBool(true)));
-    }
+    EXPECT_THAT(Interpret(kProgram, "nested_pattern", {incoming}),
+                IsOkAndHolds(InterpValue::MakeBool(true)));
+    EXPECT_THAT(Interpret(kProgram, "alternatives",
+                          {incoming, InterpValue::MakeBool(true)}),
+                IsOkAndHolds(InterpValue::MakeBool(true)));
     const auto nested_match = Interpret(kProgram, "nested_match", {incoming});
-    if (inner == 0x100) {
+    if (inner != 0x300) {
       EXPECT_THAT(nested_match, IsOkAndHolds(InterpValue::MakeBool(true)));
     } else {
       EXPECT_THAT(nested_match, StatusIs(absl::StatusCode::kInternal,
                                          HasSubstr("malformed value")));
     }
-    const auto matching_payload =
-        Interpret(kProgram, "matching_payload", {incoming});
-    if (inner == 0x103) {
-      EXPECT_THAT(matching_payload, StatusIs(absl::StatusCode::kInternal,
-                                             HasSubstr("malformed value")));
-    } else {
-      EXPECT_THAT(matching_payload,
-                  IsOkAndHolds(InterpValue::MakeBool(inner == 0x100)));
+    for (const auto& observed :
+         {Interpret(kProgram, "matching_payload", {incoming}),
+          Interpret(kProgram, "alternatives",
+                    {incoming, InterpValue::MakeBool(false)})}) {
+      if (inner == 0x103) {
+        EXPECT_THAT(observed,
+                    StatusIs(absl::StatusCode::kInternal, HasSubstr("Code")));
+      } else {
+        EXPECT_THAT(observed,
+                    IsOkAndHolds(InterpValue::MakeBool(inner == 0x100)));
+      }
     }
   }
 }
@@ -4662,9 +4739,8 @@ TEST_F(BytecodeInterpreterTest,
                           "identity(...) => Message::Small(10)"));
 }
 
-// Negative test: Equality rejects malformed nested tags after unequal members.
 TEST_F(BytecodeInterpreterTest,
-       SemanticSumEqualityRejectsNestedMalformedInput) {
+       SemanticSumEqualityIgnoresNestedTagsAfterAMismatch) {
   const InterpValue malformed = InterpValue::MakeTuple(
       {InterpValue::MakeUBits(2, 3),
        InterpValue::MakeTuple({InterpValue::MakeUBits(8, 0xe5)})});
@@ -4675,21 +4751,16 @@ TEST_F(BytecodeInterpreterTest,
       {InterpValue::MakeUBits(1, 1),
        InterpValue::MakeTuple({InterpValue::MakeUBits(16, 0)})});
   for (bool reverse : {false, true}) {
-    EXPECT_THAT(
-        Interpret(kTransparentSumProgram, "outer_equal",
-                  {reverse ? wide : wrapped, reverse ? wrapped : wide}),
-        StatusIs(
-            absl::StatusCode::kInternal,
-            HasSubstr("Semantic sum equality received a malformed value")));
+    EXPECT_THAT(Interpret(kTransparentSumProgram, "outer_equal",
+                          {reverse ? wide : wrapped, reverse ? wrapped : wide}),
+                IsOkAndHolds(InterpValue::MakeBool(false)));
   }
   const InterpValue lhs =
       InterpValue::MakeTuple({InterpValue::MakeUBits(1, 0), malformed});
   const InterpValue rhs =
       InterpValue::MakeTuple({InterpValue::MakeUBits(1, 1), malformed});
-  EXPECT_THAT(
-      Interpret(kTransparentSumProgram, "tuple_equal", {lhs, rhs}),
-      StatusIs(absl::StatusCode::kInternal,
-               HasSubstr("Semantic sum equality received a malformed value")));
+  EXPECT_THAT(Interpret(kTransparentSumProgram, "tuple_equal", {lhs, rhs}),
+              IsOkAndHolds(InterpValue::MakeBool(false)));
 }
 
 TEST_F(BytecodeInterpreterTest, NamedSumConstantMatchesClosedConstructor) {
@@ -4770,8 +4841,134 @@ fn field(x: Inner) -> bool {
   }
 }
 
-TEST_F(BytecodeInterpreterTest,
-       ClosedSumPatternsObserveFieldsInDeclarationOrder) {
+TEST_F(BytecodeInterpreterTest, SumPatternsCheckOnlyReachedEnumMembers) {
+  constexpr std::string_view kImported = R"(
+pub enum Code: u2 { Ok = 0 }
+pub enum Box: u2 { Wrap((u8, Code)) = 0, Empty = 1 }
+pub const PAIR = (u8:7, Code::Ok);
+pub const WANTED = Box::Wrap(PAIR);
+)";
+  constexpr std::string_view kProgram = R"(
+import imported;
+type Code = imported::Code;
+type Box = imported::Box;
+const PAIR = imported::PAIR;
+const WANTED = Box::Wrap(PAIR);
+fn spelled(x: Box) -> bool {
+  match x { Box::Wrap((u8:7, Code::Ok)) => true, _ => false }
+}
+fn named(x: Box) -> bool { match x { WANTED => true, _ => false } }
+fn qualified(x: Box) -> bool { match x { imported::WANTED => true, _ => false } }
+fn field(x: Box) -> bool { match x { Box::Wrap(PAIR) => true, _ => false } }
+fn projected(x: Box) -> bool {
+  const (LOCAL,) = (PAIR,);
+  match x { Box::Wrap(LOCAL) => true, _ => false }
+}
+fn bind(x: Box) -> bool {
+  match x { Box::Wrap((u8:7, code)) => code == Code::Ok, _ => false }
+}
+fn load(x: Box) -> bool {
+  let ok = Code::Ok;
+  match x { Box::Wrap((u8:7, ok)) => true, _ => false }
+}
+fn compare_then_read(x: Box) -> bool {
+  let expected = Box::Wrap((u8:9, Code::Ok));
+  match x {
+    expected => true,
+    Box::Wrap((u8:7, Code::Ok)) => true,
+    _ => false,
+  }
+}
+fn bind_pair(x: Box) -> bool {
+  match x { Box::Wrap(pair) => pair == PAIR, _ => false }
+}
+fn load_pair(x: Box) -> bool {
+  let pair = PAIR;
+  match x { Box::Wrap(pair) => true, _ => false }
+}
+fn ignore(x: Box) -> bool {
+  match x { Box::Wrap((u8:7, _)) => true, _ => false }
+}
+enum Packet { Both((Box, bool), bool), Empty }
+const FIELDS = (WANTED, true);
+fn closed(x: Box) -> bool {
+  let packet = Packet::Both((x, true), true);
+  match packet { Packet::Both(FIELDS, true) => true, _ => false }
+}
+fn by_value(x: Box) -> bool {
+  let expected = WANTED;
+  match x { expected => true, _ => false }
+}
+fn open_field(x: Box) -> bool {
+  let packet = Packet::Both((x, true), true);
+  match packet { Packet::Both(FIELDS, _) => true, _ => false }
+}
+)";
+  XLS_ASSERT_OK(
+      ParseAndTypecheck(kImported, "imported.x", "imported", &*import_data_));
+  XLS_ASSERT_OK_AND_ASSIGN(TypecheckedModule tm, ParseAndTypecheckOrPrintError(
+                                                     kProgram, &*import_data_));
+  using Result = testing::Matcher<const absl::StatusOr<InterpValue>&>;
+  const Result bad_code = StatusIs(
+      absl::StatusCode::kInternal,
+      AllOf(HasSubstr("Code"), HasSubstr("expected a declared member")));
+  const Result yes = IsOkAndHolds(InterpValue::MakeBool(true));
+  const Result no = IsOkAndHolds(InterpValue::MakeBool(false));
+  for (const auto& [name, wrong_byte, right_byte] :
+       {std::tuple{"spelled", no, bad_code}, std::tuple{"named", no, bad_code},
+        std::tuple{"qualified", no, bad_code},
+        std::tuple{"field", no, bad_code},
+        std::tuple{"projected", no, bad_code}, std::tuple{"bind", no, bad_code},
+        std::tuple{"load", no, bad_code},
+        std::tuple{"compare_then_read", no, bad_code},
+        std::tuple{"closed", no, bad_code},
+        // Binding or loading the ordinary tuple exposes all its members.
+        std::tuple{"bind_pair", bad_code, bad_code},
+        std::tuple{"load_pair", bad_code, bad_code},
+        std::tuple{"ignore", no, yes}, std::tuple{"by_value", no, no},
+        std::tuple{"open_field", no, no}}) {
+    SCOPED_TRACE(name);
+    XLS_ASSERT_OK_AND_ASSIGN(Function * fn,
+                             tm.module->GetMemberOrError<Function>(name));
+    XLS_ASSERT_OK_AND_ASSIGN(
+        auto bytecode, BytecodeEmitter::Emit(&*import_data_, tm.type_info, *fn,
+                                             ParametricEnv()));
+    auto run = [&](int64_t byte, int64_t code) {
+      return BytecodeInterpreter::Interpret(
+          &*import_data_, bytecode.get(),
+          {internal::CreateEncodedSumTuple(
+              InterpValue::MakeUBits(2, 0),
+              InterpValue::MakeUBits(10, (byte << 2) | code))});
+    };
+    EXPECT_THAT(run(8, 2), wrong_byte);
+    EXPECT_THAT(run(7, 2), right_byte);
+    EXPECT_THAT(run(7, 0), yes);
+  }
+}
+
+TEST_F(BytecodeInterpreterTest, ClosedSumPatternsVisitStructsAndArraysInOrder) {
+  constexpr std::string_view kProgram = R"(
+enum Code: u2 { Ok = 0, Other = 1 }
+struct Fields { flag: bool, codes: Code[2] }
+enum Message: u1 { Data(Fields) = 0, End = 1 }
+const WANTED = Message::Data(Fields { flag: true, codes: [Code::Ok, Code::Ok] });
+fn main(x: Message) -> bool { match x { WANTED => true, _ => false } }
+)";
+  auto match = [&](int64_t payload) {
+    return Interpret(
+        kProgram, "main",
+        {internal::CreateEncodedSumTuple(InterpValue::MakeUBits(1, 0),
+                                         InterpValue::MakeUBits(5, payload))});
+  };
+  // The flag precedes the array. Index zero occupies the low two bits.
+  EXPECT_THAT(match(0b10000), IsOkAndHolds(InterpValue::MakeBool(true)));
+  EXPECT_THAT(match(0b00010), IsOkAndHolds(InterpValue::MakeBool(false)));
+  EXPECT_THAT(match(0b11001), IsOkAndHolds(InterpValue::MakeBool(false)));
+  EXPECT_THAT(match(0b11000),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("Code")));
+}
+
+TEST_F(BytecodeInterpreterTest, SumPatternsObserveFieldsInDeclarationOrder) {
   constexpr std::string_view kProgram = R"(
 enum Code: u1 { Ok = 0 }
 enum Leaf: u1 { Other = 0, Some(Code) = 1 }
@@ -4804,7 +5001,8 @@ fn open_pattern(x: Root) -> bool {
     return internal::CreateEncodedSumTuple(InterpValue::MakeUBits(1, 0),
                                            InterpValue::MakeUBits(4, payload));
   };
-  for (std::string_view fn : {"named", "declared", "reversed", "nested"}) {
+  for (std::string_view fn :
+       {"named", "declared", "reversed", "nested", "open_pattern"}) {
     SCOPED_TRACE(fn);
     EXPECT_THAT(Interpret(kProgram, fn, {pair(0b0010)}),
                 IsOkAndHolds(InterpValue::MakeBool(true)));
@@ -4814,13 +5012,9 @@ fn open_pattern(x: Root) -> bool {
     EXPECT_THAT(Interpret(kProgram, fn, {pair(0b0011)}),
                 StatusIs(absl::StatusCode::kInternal, HasSubstr("Code")));
   }
-  // With a runtime reference, the malformed second field is reached before
-  // the first field has a chance to miss.
-  EXPECT_THAT(Interpret(kProgram, "open_pattern", {pair(0b1011)}),
-              StatusIs(absl::StatusCode::kInternal, HasSubstr("Code")));
 }
 
-TEST_F(BytecodeInterpreterTest, SemanticSumEqualityRejectsMalformedInput) {
+TEST_F(BytecodeInterpreterTest, SemanticSumWithUndeclaredTagEqualsItself) {
   constexpr std::string_view kProgram = R"(
 enum Option: u2 {
   None = 0,
@@ -4835,10 +5029,8 @@ fn main(x: Option) -> bool {
       {InterpValue::MakeUBits(/*bit_count=*/2, /*value=*/3),
        InterpValue::MakeTuple(
            {InterpValue::MakeUBits(/*bit_count=*/32, /*value=*/7)})});
-  EXPECT_THAT(
-      Interpret(kProgram, "main", {malformed}),
-      StatusIs(absl::StatusCode::kInternal,
-               HasSubstr("Semantic sum equality received a malformed value")));
+  EXPECT_THAT(Interpret(kProgram, "main", {malformed}),
+              IsOkAndHolds(InterpValue::MakeBool(true)));
 }
 
 TEST_F(BytecodeInterpreterTest, SemanticSumRuntimeOperandsAndNamedOrder) {
@@ -4888,8 +5080,11 @@ fn constructor_first(x: Outer, other: Outer) -> bool {
 fn value_first(x: Outer, other: Outer) -> bool {
   match x { other | Outer::Wrapped(_) => true, _ => false }
 }
-fn tuple_root(x: Outer, other: Outer, skip: bool) -> bool {
-  match (x, skip) { (_, true) | (other, _) => true, _ => false }
+fn accepts(flag: bool, x: Outer, expected: Outer) -> bool {
+  match (flag, x) {
+    (true, _) | (_, expected) => true,
+    _ => false,
+  }
 }
 )";
   auto outer = [](int64_t tag, int64_t payload) {
@@ -4920,34 +5115,94 @@ fn tuple_root(x: Outer, other: Outer, skip: bool) -> bool {
   check_trace(wrapped, wrapped, true);       // Both.
   check_trace(empty, wrapped, false);        // Neither.
   EXPECT_THAT(Interpret(kProgram, "value_first", {invalid_nested, empty}),
-              malformed);
-  EXPECT_THAT(Interpret(kProgram, "tuple_root",
-                        {invalid_nested, empty, InterpValue::MakeBool(true)}),
               IsOkAndHolds(InterpValue::MakeBool(true)));
-  EXPECT_THAT(Interpret(kProgram, "tuple_root",
-                        {invalid_nested, empty, InterpValue::MakeBool(false)}),
-              malformed);
+  auto accepts = [&](bool flag, const InterpValue& expected) {
+    return Interpret(kProgram, "accepts",
+                     {InterpValue::MakeBool(flag), invalid_nested, expected});
+  };
+  EXPECT_THAT(accepts(true, empty), IsOkAndHolds(InterpValue::MakeBool(true)));
+  EXPECT_THAT(accepts(false, empty), IsOkAndHolds(InterpValue::MakeBool(false)));
+  EXPECT_THAT(accepts(false, outer(1, 0x301)),
+              IsOkAndHolds(InterpValue::MakeBool(true)));
+  EXPECT_THAT(accepts(false, wrapped),
+              IsOkAndHolds(InterpValue::MakeBool(false)));
 }
 
-TEST_F(BytecodeInterpreterTest, SemanticSumAssertEqRejectsMalformedInput) {
+TEST_F(BytecodeInterpreterTest, SemanticSumAssertionsUseTypedEquality) {
   constexpr std::string_view kProgram = R"(
-enum Option: u2 {
-  None = 0,
-  Some(u32) = 1,
+#![feature(generics)]
+enum Inner: u2 { Byte(u8) = 0, End = 1 }
+enum Code: u2 { Ok = 0 }
+enum Outer: u1 { Wrap(Inner) = 0, Status(Code) = 1 }
+fn check<T: type>(x: T, y: T, equal: bool) {
+  if equal { assert_eq(x, y) } else { assert_ne(x, y) }
+}
+fn direct(x: Inner, y: Inner, equal: bool) { check(x, y, equal) }
+fn nested(x: Outer, y: Outer, equal: bool) { check(x, y, equal) }
+)";
+  auto outer = [](int64_t tag, int64_t payload) {
+    return internal::CreateEncodedSumTuple(InterpValue::MakeUBits(1, tag),
+                                           InterpValue::MakeUBits(10, payload));
+  };
+  const InterpValue invalid = MakeByteOrEnd(3, 1);
+  const InterpValue byte = MakeByteOrEnd(0, 7);
+  for (const auto& [entry, lhs, rhs, equal, lhs_text, rhs_text] :
+       {std::tuple{"direct", invalid, MakeByteOrEnd(3, 2), true,
+                   "lhs: <Sum tag u2:3", "rhs: <Sum tag u2:3"},
+        std::tuple{"direct", invalid, MakeByteOrEnd(2, 1), false,
+                   "lhs: <Sum tag u2:3", "rhs: <Sum tag u2:2"},
+        std::tuple{"direct", invalid, byte, false, "lhs: <Sum tag u2:3",
+                   "rhs: Inner::Byte(u8:7)"},
+        std::tuple{"direct", byte, invalid, false, "lhs: Inner::Byte(u8:7)",
+                   "rhs: <Sum tag u2:3"},
+        std::tuple{"direct", MakeByteOrEnd(1, 1), MakeByteOrEnd(1, 2), true,
+                   "lhs: Inner::End", "rhs: Inner::End"},
+        std::tuple{"nested", outer(0, 0x301), outer(0, 0x302), true,
+                   "lhs: <Sum tag u2:3", "rhs: <Sum tag u2:3"},
+        std::tuple{"nested", outer(0, 0x301), outer(0, 7), false,
+                   "lhs: <Sum tag u2:3", "rhs: Outer::Wrap(Inner::Byte(u8:7))"},
+        std::tuple{"nested", outer(1, 2), outer(1, 2), true, "lhs: <Enum value",
+                   "rhs: <Enum value"},
+        std::tuple{"nested", outer(1, 2), outer(1, 0), false,
+                   "lhs: <Enum value", "rhs: Outer::Status(Code::Ok"}}) {
+    SCOPED_TRACE(entry);
+    SCOPED_TRACE(lhs.ToString());
+    SCOPED_TRACE(rhs.ToString());
+    EXPECT_THAT(
+        Interpret(kProgram, entry, {lhs, rhs, InterpValue::MakeBool(equal)}),
+        IsOkAndHolds(InterpValue::MakeUnit()));
+    EXPECT_THAT(
+        Interpret(kProgram, entry, {lhs, rhs, InterpValue::MakeBool(!equal)}),
+        StatusIs(absl::StatusCode::kInternal,
+                 AllOf(HasSubstr("FailureError: test.x:"),
+                       HasSubstr(equal ? "were equal" : "were not equal"),
+                       HasSubstr(lhs_text), HasSubstr(rhs_text))));
+  }
 }
 
-fn main(x: Option) {
-  assert_eq(x, x);
-}
+TEST_F(BytecodeInterpreterTest, AssertEqReportsFirstSemanticArrayDifference) {
+  constexpr std::string_view kProgram = R"(
+enum Inner: u2 { Byte(u8) = 0, End = 1 }
+fn main(x: Inner[2], y: Inner[2]) { assert_eq(x, y) }
 )";
-  InterpValue malformed = InterpValue::MakeTuple(
-      {InterpValue::MakeUBits(/*bit_count=*/2, /*value=*/3),
-       InterpValue::MakeTuple(
-           {InterpValue::MakeUBits(/*bit_count=*/32, /*value=*/7)})});
-  EXPECT_THAT(
-      Interpret(kProgram, "main", {malformed}),
-      StatusIs(absl::StatusCode::kInternal,
-               HasSubstr("Semantic sum assert_eq received a malformed value")));
+  // Index 0 differs in raw bits only. Both full arrays are unprintable.
+  XLS_ASSERT_OK_AND_ASSIGN(
+      InterpValue lhs,
+      InterpValue::MakeArray({MakeByteOrEnd(3, 1), MakeByteOrEnd(0, 7)}));
+  for (const auto& [last, expected] :
+       {std::pair{MakeByteOrEnd(0, 9), "Inner::Byte(u8:9)"},
+        std::pair{MakeByteOrEnd(2, 9), "<Sum tag u2:2"}}) {
+    XLS_ASSERT_OK_AND_ASSIGN(
+        InterpValue rhs, InterpValue::MakeArray({MakeByteOrEnd(3, 2), last}));
+    EXPECT_THAT(
+        Interpret(kProgram, "main", {lhs, rhs}),
+        StatusIs(absl::StatusCode::kInternal,
+                 AllOf(HasSubstr("FailureError: test.x:3:"),
+                       HasSubstr("were not equal"),
+                       HasSubstr(
+                           "first differing index: 1 :: Inner::Byte(u8:7) vs "),
+                       HasSubstr(expected))));
+  }
 }
 
 // Negative test: Malformed tags report errors before normal or invalid raw arms.

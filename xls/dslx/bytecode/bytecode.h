@@ -50,11 +50,8 @@ class Bytecode {
     kSAdd,
     // Performs a bitwise AND of the top two values on the stack.
     kAnd,
-    // Shallowly observes TOS0 as the SumType in the data argument, checking its
-    // constructor and ordinary payload validity without changing its bits.
-    // Dirty padding and unobserved nested sum tags are allowed. Runs within
-    // kBeginMatch/kEndMatch so subsequent constructor patterns reuse the
-    // result.
+    // Checks the representation and outer tag of the sum at TOS0. Each arm
+    // observes only the payload fields reached by its pattern.
     kAssertWellFormed,
     // Starts observation reuse for one fixed sum-containing match scrutinee.
     // Neither this instruction nor kEndMatch changes the value stack.
@@ -246,33 +243,29 @@ class Bytecode {
     std::optional<ParametricEnv> callee_bindings_;
   };
 
-  struct SumPayloadPatternItem;
-
-  // Encapsulates an element in a MatchArm's pattern. For literals, a
-  // this is an InterpValue. For NameRefs, this is the associated SlotIndex. For
-  // NameDefs (i.e., assignments to a name from the value to match), this is the
-  // SlotIndex to which to store, and for wildcards, this is a simple "matches
-  // anything" flag.
+  // One pattern test or binding. The first occurrence of a local name in
+  // matching order stores the value. Later occurrences load it for comparison.
   class MatchArmItem {
    public:
     // Sum-containing constants require their semantic type for equality. The
     // borrowed type must outlive the bytecode; omit it for raw comparisons.
     static MatchArmItem MakeInterpValue(const InterpValue& interp_value,
                                         const Type* value_type = nullptr);
-    // Loads a constant from a frame slot, with the same type lifetime contract.
+    // Loads a bound value from a slot, with the same type lifetime contract.
     static MatchArmItem MakeLoad(SlotIndex slot_index,
                                  const Type* value_type = nullptr);
     static MatchArmItem MakeStore(SlotIndex slot_index);
     static MatchArmItem MakeRange(InterpValue start, InterpValue limit);
     // The borrowed type must outlive the bytecode. variant_index is declaration
     // order, not the semantic discriminant. Supply one item per declared
-    // payload member, including wildcards, in observation order (declaration
-    // order for fully specified values, written order for open patterns).
-    static MatchArmItem MakeSum(
-        const SumType* sum_type, int64_t variant_index,
-        std::vector<SumPayloadPatternItem> payload_items);
+    // payload member, including wildcards, in declaration order.
+    static MatchArmItem MakeSum(const SumType* sum_type, int64_t variant_index,
+                                std::vector<MatchArmItem> payload_items);
     static MatchArmItem MakeInvalidSum();
+    // Also used for the ordered members of a closed struct or array constant.
     static MatchArmItem MakeTuple(std::vector<MatchArmItem> elements);
+    // Projects one position of a tuple, struct or non-bits array pattern.
+    static const Type& GetAggregateMemberType(const Type& type, int64_t index);
     static MatchArmItem MakeWildcard();
     static MatchArmItem MakeRestOfTuple();
 
@@ -296,7 +289,7 @@ class Bytecode {
     struct SumMatchData {
       const SumType* sum_type;
       int64_t variant_index;
-      std::vector<SumPayloadPatternItem> payload_items;
+      std::vector<MatchArmItem> payload_items;
     };
 
     absl::StatusOr<InterpValue> interp_value() const;
@@ -323,11 +316,6 @@ class Bytecode {
     std::optional<std::variant<InterpValue, SlotIndex, RangeData, SumMatchData,
                                std::vector<MatchArmItem>>>
         data_;
-  };
-
-  struct SumPayloadPatternItem {
-    int64_t member_index;  // Declaration order in the active variant.
-    MatchArmItem pattern;
   };
 
   // Represents the functions that are provided by a `Spawn` node, to decouple

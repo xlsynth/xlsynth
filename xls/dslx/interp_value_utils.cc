@@ -49,14 +49,13 @@ namespace xls::dslx {
 
 namespace {
 
-// Transport and outer construction require shape, not observation of nested
-// tags. Source values and equality require every active constructor to be
-// valid.
-enum class SumValidation { kRepresentation, kDeclaredConstructors };
+// Equality checks only the carrier shape. Construction and argument transport
+// additionally check exposed numeric enums. Strict validation also follows
+// declared constructors into their active payloads.
+enum class ValueValidation { kShape, kOrdinaryEnums, kStrict };
 
-// Shares ordinary type checks while making sum-observation depth explicit.
 absl::Status ValidateValue(const InterpValue& value, const Type& type,
-                           SumValidation sum_validation);
+                           ValueValidation validation);
 
 void CollectLeafChannelReferences(const InterpValue& channel_or_array,
                                   std::vector<InterpValue>& leaves) {
@@ -332,10 +331,10 @@ absl::Status ValidateEncodedSumShape(const InterpValue& value,
 absl::StatusOr<InterpValue> DecodeRawSumValue(const SumType& sum_type,
                                               const InterpValue& tag,
                                               const InterpValue& payload_slot,
-                                              SumValidation sum_validation) {
+                                              ValueValidation validation) {
   InterpValue raw_value = internal::CreateEncodedSumTuple(tag, payload_slot);
   XLS_RETURN_IF_ERROR(ValidateEncodedSumShape(raw_value, sum_type));
-  if (sum_validation == SumValidation::kRepresentation) {
+  if (validation != ValueValidation::kStrict) {
     return raw_value;
   }
 
@@ -379,6 +378,23 @@ absl::Status ValidateBitsLikeValue(const InterpValue& value, const Type& type,
     return absl::InvalidArgumentError(absl::StrFormat(
         "Value `%s` does not match `%s`: expected %s bits.", value.ToString(),
         type.ToString(), expected_signed ? "signed" : "unsigned"));
+  }
+  return absl::OkStatus();
+}
+
+// Both tuples and structs use tuple storage. Replay needs the same kind and
+// arity checks as validation before it can convert the individual members.
+absl::Status ValidateTupleShape(const InterpValue& value, const Type& type,
+                                int64_t expected_size) {
+  if (!value.IsTuple()) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Expected %s-typed value `%s`; got `%s`.", type.GetDebugTypeName(),
+        type.ToString(), value.ToString()));
+  } else if (value.GetValuesOrDie().size() != expected_size) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Value `%s` does not match `%s`: expected %d members; got %d.",
+        value.ToString(), type.ToString(), expected_size,
+        value.GetValuesOrDie().size()));
   }
   return absl::OkStatus();
 }
@@ -432,41 +448,33 @@ absl::Status ValidateEnumValue(const InterpValue& value,
 
 namespace internal {
 
-// One validator/comparator serves ordinary calls and match-local reuse. A null
-// observation owner keeps ordinary validation free of path/map allocation.
+// Ordinary calls use transient storage. Match comparisons and projections
+// share the decoded fields of a single immutable scrutinee.
 class ValueTraversal {
  public:
-  explicit ValueTraversal(SumValidation sum_validation,
-                          MatchValueObservation* observation = nullptr,
-                          MatchValueObservation::Path path = {})
-      : sum_validation_(sum_validation),
+  explicit ValueTraversal(
+      ValueValidation validation,
+      absl::optional_ref<MatchValueObservation> observation = std::nullopt,
+      MatchValueObservation::Path path = {})
+      : validation_(validation),
         observation_(observation),
         path_(std::move(path)) {}
 
-  // Checks according to sum_validation_, reusing successful complete subtrees
-  // only when this traversal belongs to a match observation owner.
   absl::Status Validate(const InterpValue& value, const Type& type);
-  // Both operands must already be fully validated. Only RHS storage is reused;
-  // constants and their comparison results are never retained in the owner.
-  absl::StatusOr<bool> Compare(const InterpValue& lhs, const InterpValue& rhs,
-                               const Type& type);
-  // Checks one constructor and ordinary payload validity, not nested sum tags.
+  absl::StatusOr<bool> Equal(const InterpValue& lhs, const InterpValue& rhs,
+                             const Type& type);
+  // Checks one constructor and applies the requested checks to its members.
   absl::StatusOr<const std::vector<InterpValue>*> ObserveSum(
       const SumType& type, const InterpValue& value,
       std::vector<InterpValue>& transient_payload);
 
  private:
-  const MatchValueObservation::Observation* FindObservation() const;
-  absl::Status ValidateUncached(const InterpValue& value, const Type& type);
-  absl::Status ValidateTupleValue(const InterpValue& value,
-                                  const TupleType& type);
-  absl::Status ValidateStructValue(const InterpValue& value,
-                                   const StructTypeBase& type);
+  absl::Status ValidateMembers(const InterpValue& value, const Type& type,
+                               absl::Span<const std::unique_ptr<Type>> members);
   absl::Status ValidateArrayValue(const InterpValue& value,
                                   const ArrayType& type);
-  absl::Status ValidateSumValue(const InterpValue& value, const SumType& type);
-  absl::Status ValidateChild(int64_t index, const InterpValue& value,
-                             const Type& type);
+  absl::StatusOr<bool> Compare(const InterpValue& lhs, const InterpValue& rhs,
+                               const Type& type);
   absl::StatusOr<bool> CompareChild(int64_t index, const InterpValue& lhs,
                                     const InterpValue& rhs, const Type& type);
   // Returns owner-backed storage for matches, or uses transient_payload for
@@ -476,63 +484,20 @@ class ValueTraversal {
       const InterpValue& payload_slot,
       std::vector<InterpValue>& transient_payload);
 
-  SumValidation sum_validation_;
-  MatchValueObservation* observation_;
+  ValueValidation validation_;
+  absl::optional_ref<MatchValueObservation> observation_;
   MatchValueObservation::Path path_;
 };
-
-const MatchValueObservation::Observation* ValueTraversal::FindObservation()
-    const {
-  if (observation_ != nullptr) {
-    auto it = observation_->observations_.find(path_);
-    return it == observation_->observations_.end() ? nullptr : &it->second;
-  } else {
-    return nullptr;
-  }
-}
-
-absl::Status ValueTraversal::Validate(const InterpValue& value,
-                                      const Type& type) {
-  if (observation_ == nullptr || !type.IsAggregate()) {
-    // Scalar leaves have no decoded payload or recursive work to retain.
-    return ValidateUncached(value, type);
-  } else if (const auto* existing = FindObservation();
-             existing != nullptr &&
-             existing->validation ==
-                 MatchValueObservation::Validation::kComplete) {
-    return absl::OkStatus();
-  } else {
-    XLS_RETURN_IF_ERROR(ValidateUncached(value, type));
-    if (sum_validation_ == SumValidation::kDeclaredConstructors) {
-      observation_->observations_[path_].validation =
-          MatchValueObservation::Validation::kComplete;
-    }
-    return absl::OkStatus();
-  }
-}
-
-absl::Status ValueTraversal::ValidateChild(int64_t index,
-                                           const InterpValue& value,
-                                           const Type& type) {
-  if (observation_ != nullptr) {
-    path_.push_back(index);
-  }
-  absl::Status status = Validate(value, type);
-  if (observation_ != nullptr) {
-    path_.pop_back();
-  }
-  return status;
-}
 
 absl::StatusOr<bool> ValueTraversal::CompareChild(int64_t index,
                                                   const InterpValue& lhs,
                                                   const InterpValue& rhs,
                                                   const Type& type) {
-  if (observation_ != nullptr) {
+  if (observation_.has_value()) {
     path_.push_back(index);
   }
   absl::StatusOr<bool> equal = Compare(lhs, rhs, type);
-  if (observation_ != nullptr) {
+  if (observation_.has_value()) {
     path_.pop_back();
   }
   return equal;
@@ -542,58 +507,28 @@ absl::StatusOr<const std::vector<InterpValue>*> ValueTraversal::DecodePayload(
     const SumTypeEncoding::VariantInfo& variant,
     const InterpValue& payload_slot,
     std::vector<InterpValue>& transient_payload) {
-  if (observation_ == nullptr) {
+  if (!observation_.has_value()) {
     XLS_ASSIGN_OR_RETURN(transient_payload,
                          DecodeVariantPayloadValues(variant, payload_slot));
     return &transient_payload;
+  } else if (auto it = observation_->payloads_.find(path_);
+             it != observation_->payloads_.end()) {
+    return &it->second;
   } else {
-    auto& entry = observation_->observations_[path_];
-    if (!entry.payload.has_value()) {
-      XLS_ASSIGN_OR_RETURN(entry.payload,
-                           DecodeVariantPayloadValues(variant, payload_slot));
-    }
-    return &*entry.payload;
+    XLS_ASSIGN_OR_RETURN(std::vector<InterpValue> payload,
+                         DecodeVariantPayloadValues(variant, payload_slot));
+    return &observation_->payloads_.emplace(path_, std::move(payload))
+                .first->second;
   }
 }
 
-absl::Status ValueTraversal::ValidateTupleValue(const InterpValue& value,
-                                                const TupleType& tuple_type) {
-  if (!value.IsTuple()) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Expected tuple-typed value `%s`; got `%s`.",
-                        tuple_type.ToString(), value.ToString()));
-  }
+absl::Status ValueTraversal::ValidateMembers(
+    const InterpValue& value, const Type& type,
+    absl::Span<const std::unique_ptr<Type>> members) {
+  XLS_RETURN_IF_ERROR(ValidateTupleShape(value, type, members.size()));
   const std::vector<InterpValue>& elements = value.GetValuesOrDie();
-  if (elements.size() != tuple_type.size()) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "Value `%s` does not match `%s`: expected %d members; got %d.",
-        value.ToString(), tuple_type.ToString(), tuple_type.size(),
-        static_cast<int64_t>(elements.size())));
-  }
-  for (int64_t i = 0; i < tuple_type.size(); ++i) {
-    XLS_RETURN_IF_ERROR(
-        ValidateChild(i, elements.at(i), tuple_type.GetMemberType(i)));
-  }
-  return absl::OkStatus();
-}
-
-absl::Status ValueTraversal::ValidateStructValue(
-    const InterpValue& value, const StructTypeBase& struct_type) {
-  if (!value.IsTuple()) {
-    return absl::InvalidArgumentError(
-        absl::StrFormat("Expected struct-typed value `%s`; got `%s`.",
-                        struct_type.ToString(), value.ToString()));
-  }
-  const std::vector<InterpValue>& elements = value.GetValuesOrDie();
-  if (elements.size() != struct_type.size()) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "Value `%s` does not match `%s`: expected %d members; got %d.",
-        value.ToString(), struct_type.ToString(), struct_type.size(),
-        static_cast<int64_t>(elements.size())));
-  }
-  for (int64_t i = 0; i < struct_type.size(); ++i) {
-    XLS_RETURN_IF_ERROR(
-        ValidateChild(i, elements.at(i), struct_type.GetMemberType(i)));
+  for (int64_t i = 0; i < members.size(); ++i) {
+    XLS_RETURN_IF_ERROR(Validate(elements.at(i), *members.at(i)));
   }
   return absl::OkStatus();
 }
@@ -616,48 +551,28 @@ absl::Status ValueTraversal::ValidateArrayValue(const InterpValue& value,
     return ValidateEmptyArrayElementSumWidths(array_type);
   }
   for (int64_t i = 0; i < elements.size(); ++i) {
-    XLS_RETURN_IF_ERROR(
-        ValidateChild(i, elements.at(i), array_type.element_type()));
+    XLS_RETURN_IF_ERROR(Validate(elements.at(i), array_type.element_type()));
   }
   return absl::OkStatus();
 }
 
-absl::Status ValueTraversal::ValidateSumValue(const InterpValue& value,
-                                              const SumType& sum_type) {
-  XLS_ASSIGN_OR_RETURN(internal::EncodedSumView sum_view,
-                       internal::GetEncodedSumView(value));
-  const SumTypeEncoding encoding(sum_type);
-  XLS_RETURN_IF_ERROR(ValidateEncodedSumShape(value, sum_type));
-
-  XLS_ASSIGN_OR_RETURN(
-      SumTypeEncoding::VariantInfo variant,
-      encoding.GetVariantByTagBits(sum_view.tag.GetBitsOrDie()));
-  const SumTypeVariant& variant_def = *variant.variant;
-  std::vector<InterpValue> transient_payload;
-  XLS_ASSIGN_OR_RETURN(
-      const std::vector<InterpValue>* active_payload_values,
-      DecodePayload(variant, sum_view.payload_slot, transient_payload));
-  for (int64_t i = 0; i < active_payload_values->size(); ++i) {
-    XLS_RETURN_IF_ERROR(ValidateChild(i, active_payload_values->at(i),
-                                      variant_def.GetMemberType(i)));
-  }
-  return absl::OkStatus();
-}
-
-absl::Status ValueTraversal::ValidateUncached(const InterpValue& value,
-                                              const Type& type) {
+absl::Status ValueTraversal::Validate(const InterpValue& value,
+                                      const Type& type) {
   if (auto* sum_type = dynamic_cast<const SumType*>(&type)) {
-    if (sum_validation_ == SumValidation::kRepresentation) {
-      return ValidateEncodedSumShape(value, *sum_type);
+    if (validation_ == ValueValidation::kStrict) {
+      std::vector<InterpValue> payload;
+      return ObserveSum(*sum_type, value, payload).status();
     } else {
-      return ValidateSumValue(value, *sum_type);
+      return ValidateEncodedSumShape(value, *sum_type);
     }
   } else if (auto* tuple_type = dynamic_cast<const TupleType*>(&type)) {
-    return ValidateTupleValue(value, *tuple_type);
+    return ValidateMembers(value, type, tuple_type->members());
   } else if (auto* struct_type = dynamic_cast<const StructTypeBase*>(&type)) {
-    return ValidateStructValue(value, *struct_type);
+    return ValidateMembers(value, type, struct_type->members());
   } else if (auto* enum_type = dynamic_cast<const EnumType*>(&type)) {
-    return ValidateEnumValue(value, *enum_type);
+    return validation_ == ValueValidation::kShape
+               ? ValidateEnumIdentity(value, *enum_type)
+               : ValidateEnumValue(value, *enum_type);
   } else if (std::optional<BitsLikeProperties> bits_like = GetBitsLike(type);
              bits_like.has_value()) {
     return ValidateBitsLikeValue(value, type, *bits_like);
@@ -675,8 +590,15 @@ absl::Status ValueTraversal::ValidateUncached(const InterpValue& value,
   }
 }
 
-// The caller has validated both complete source values. Comparison may stop at
-// the first unequal member without hiding a later malformed active constructor.
+absl::StatusOr<bool> ValueTraversal::Equal(const InterpValue& lhs,
+                                           const InterpValue& rhs,
+                                           const Type& type) {
+  // A malformed carrier is an error even after an earlier member differs.
+  XLS_RETURN_IF_ERROR(ValidateValueShape(lhs, type));
+  XLS_RETURN_IF_ERROR(ValidateValueShape(rhs, type));
+  return Compare(lhs, rhs, type);
+}
+
 absl::StatusOr<bool> ValueTraversal::Compare(const InterpValue& lhs,
                                              const InterpValue& rhs,
                                              const Type& type) {
@@ -697,25 +619,28 @@ absl::StatusOr<bool> ValueTraversal::Compare(const InterpValue& lhs,
                          internal::GetEncodedSumView(lhs));
     XLS_ASSIGN_OR_RETURN(internal::EncodedSumView rhs_view,
                          internal::GetEncodedSumView(rhs));
-    const SumTypeEncoding encoding(*sum_type);
-    XLS_ASSIGN_OR_RETURN(auto variant, encoding.GetVariantByTagBits(
-                                           lhs_view.tag.GetBitsOrDie()));
-    XLS_RETURN_IF_ERROR(
-        encoding.GetVariantByTagBits(rhs_view.tag.GetBitsOrDie()).status());
-    if (lhs_view.tag.Ne(rhs_view.tag)) {
+    const Bits& tag = lhs_view.tag.GetBitsOrDie();
+    if (tag != rhs_view.tag.GetBitsOrDie()) {
       return false;
     }
+    absl::StatusOr<SumTypeEncoding::VariantInfo> variant =
+        SumTypeEncoding(*sum_type).GetVariantByTagBits(tag);
+    if (absl::IsNotFound(variant.status())) {
+      // Equal undeclared tags have no active payload fields.
+      return true;
+    }
+    XLS_RETURN_IF_ERROR(variant.status());
     XLS_ASSIGN_OR_RETURN(
         std::vector<InterpValue> lhs_payload,
-        DecodeVariantPayloadValues(variant, lhs_view.payload_slot));
+        DecodeVariantPayloadValues(*variant, lhs_view.payload_slot));
     std::vector<InterpValue> transient_payload;
     XLS_ASSIGN_OR_RETURN(
         const std::vector<InterpValue>* rhs_payload,
-        DecodePayload(variant, rhs_view.payload_slot, transient_payload));
-    for (int64_t i = 0; i < variant.payload_size(); ++i) {
+        DecodePayload(*variant, rhs_view.payload_slot, transient_payload));
+    for (int64_t i = 0; i < variant->payload_size(); ++i) {
       XLS_ASSIGN_OR_RETURN(
           bool equal, CompareChild(i, lhs_payload.at(i), rhs_payload->at(i),
-                                   variant.variant->GetMemberType(i)));
+                                   variant->variant->GetMemberType(i)));
       if (!equal) {
         return false;
       }
@@ -745,35 +670,31 @@ absl::StatusOr<bool> ValueTraversal::Compare(const InterpValue& lhs,
 absl::StatusOr<const std::vector<InterpValue>*> ValueTraversal::ObserveSum(
     const SumType& type, const InterpValue& value,
     std::vector<InterpValue>& transient_payload) {
-  if (const auto* existing = FindObservation();
-      existing != nullptr &&
-      existing->validation != MatchValueObservation::Validation::kNone) {
-    return &*existing->payload;
-  } else {
-    XLS_RETURN_IF_ERROR(ValidateEncodedSumShape(value, type));
-    XLS_ASSIGN_OR_RETURN(EncodedSumView view,
-                         internal::GetEncodedSumView(value));
-    XLS_ASSIGN_OR_RETURN(
-        auto variant,
-        SumTypeEncoding(type).GetVariantByTagBits(view.tag.GetBitsOrDie()));
-    XLS_ASSIGN_OR_RETURN(
-        const std::vector<InterpValue>* payload,
-        DecodePayload(variant, view.payload_slot, transient_payload));
-    // Shallow observation checks ordinary enums, but not active nested sum
-    // tags. Full validation must instead recurse in member order; doing this
-    // sweep first could report a later enum error before an earlier malformed
-    // sum.
-    ValueTraversal shallow(SumValidation::kRepresentation);
+  XLS_RETURN_IF_ERROR(ValidateEncodedSumShape(value, type));
+  XLS_ASSIGN_OR_RETURN(EncodedSumView view, GetEncodedSumView(value));
+  XLS_ASSIGN_OR_RETURN(auto variant, SumTypeEncoding(type).GetVariantByTagBits(
+                                         view.tag.GetBitsOrDie()));
+  XLS_ASSIGN_OR_RETURN(
+      const std::vector<InterpValue>* payload,
+      DecodePayload(variant, view.payload_slot, transient_payload));
+  // Decode alone leaves each field for the pattern to observe in order.
+  // Strict reads always check the requested fields, even on a cache hit.
+  if (validation_ != ValueValidation::kShape) {
     for (int64_t i = 0; i < payload->size(); ++i) {
       XLS_RETURN_IF_ERROR(
-          shallow.Validate(payload->at(i), variant.variant->GetMemberType(i)));
+          Validate(payload->at(i), variant.variant->GetMemberType(i)));
     }
-    if (observation_ != nullptr) {
-      observation_->observations_[path_].validation =
-          MatchValueObservation::Validation::kShallow;
-    }
-    return payload;
   }
+  return payload;
+}
+
+absl::StatusOr<const std::vector<InterpValue>*>
+MatchValueObservation::DecodeSumPayload(const SumType& type,
+                                        const InterpValue& value,
+                                        const Path& path) {
+  std::vector<InterpValue> unused;
+  return ValueTraversal(ValueValidation::kShape, *this, path)
+      .ObserveSum(type, value, unused);
 }
 
 absl::StatusOr<const std::vector<InterpValue>*>
@@ -781,33 +702,34 @@ MatchValueObservation::GetSumPayloadValues(const SumType& type,
                                            const InterpValue& value,
                                            const Path& path) {
   std::vector<InterpValue> unused;
-  return ValueTraversal(SumValidation::kRepresentation, this, path)
+  return ValueTraversal(ValueValidation::kOrdinaryEnums, *this, path)
       .ObserveSum(type, value, unused);
 }
 
 absl::StatusOr<bool> MatchValueObservation::EqualsConstant(
     const InterpValue& constant, const InterpValue& value, const Type& type,
     const Path& path) {
-  XLS_RETURN_IF_ERROR(ValueTraversal(SumValidation::kDeclaredConstructors)
-                          .Validate(constant, type));
-  ValueTraversal traversal(SumValidation::kDeclaredConstructors, this, path);
-  XLS_RETURN_IF_ERROR(traversal.Validate(value, type));
-  return traversal.Compare(constant, value, type);
+  return ValueTraversal(ValueValidation::kShape, *this, path)
+      .Equal(constant, value, type);
 }
 
 absl::StatusOr<bool> PackedValuesEqual(const InterpValue& lhs,
                                        const InterpValue& rhs,
                                        const Type& type) {
-  ValueTraversal traversal(SumValidation::kDeclaredConstructors);
-  XLS_RETURN_IF_ERROR(traversal.Validate(lhs, type));
-  XLS_RETURN_IF_ERROR(traversal.Validate(rhs, type));
-  return traversal.Compare(lhs, rhs, type);
+  return ValueTraversal(ValueValidation::kShape).Equal(lhs, rhs, type);
+}
+
+absl::Status ValidateValueShape(const InterpValue& value, const Type& type) {
+  return ValidateValue(value, type, ValueValidation::kShape);
+}
+
+absl::Status ValidateMatchBinding(const InterpValue& value, const Type& type) {
+  return ValidateValue(value, type, ValueValidation::kOrdinaryEnums);
 }
 
 absl::Status ValidatePackedValueMatchesType(const InterpValue& value,
                                           const Type& type) {
-  return ValueTraversal(SumValidation::kDeclaredConstructors)
-      .Validate(value, type);
+  return ValidateValue(value, type, ValueValidation::kStrict);
 }
 
 }  // namespace internal
@@ -815,15 +737,15 @@ absl::Status ValidatePackedValueMatchesType(const InterpValue& value,
 namespace {
 
 absl::Status ValidateValue(const InterpValue& value, const Type& type,
-                           SumValidation sum_validation) {
-  return internal::ValueTraversal(sum_validation).Validate(value, type);
+                           ValueValidation validation) {
+  return internal::ValueTraversal(validation).Validate(value, type);
 }
 
 }  // namespace
 
 absl::Status ValidateInterpValueMatchesType(const InterpValue& value,
                                             const Type& type) {
-  return ValidateValue(value, type, SumValidation::kDeclaredConstructors);
+  return ValidateValue(value, type, ValueValidation::kStrict);
 }
 
 absl::StatusOr<bool> SemanticValuesEqual(const InterpValue& lhs,
@@ -1045,7 +967,7 @@ absl::StatusOr<InterpValue> AssembleKnownSumValue(
          ++active_index) {
       XLS_RETURN_IF_ERROR(ValidateValue(payload_values.at(active_index),
                                         variant.GetMemberType(active_index),
-                                        SumValidation::kRepresentation));
+                                        ValueValidation::kOrdinaryEnums));
     }
   }
 
@@ -1091,7 +1013,7 @@ absl::StatusOr<InterpValue> AssembleSumValue(
 absl::StatusOr<std::vector<InterpValue>> GetSumPayloadValues(
     const SumType& type, const InterpValue& value) {
   std::vector<InterpValue> payload;
-  XLS_RETURN_IF_ERROR(internal::ValueTraversal(SumValidation::kRepresentation)
+  XLS_RETURN_IF_ERROR(internal::ValueTraversal(ValueValidation::kOrdinaryEnums)
                           .ObserveSum(type, value, payload)
                           .status());
   return payload;
@@ -1214,15 +1136,17 @@ absl::StatusOr<InterpValue> SignConvertValue(const Type& type,
     return value;
   }
 
-  if (auto* tuple_type = dynamic_cast<const TupleType*>(&type)) {
-    XLS_RET_CHECK(value.IsTuple()) << value.ToString();
-    const int64_t tuple_size = value.GetValuesOrDie().size();
+  if (type.IsTuple() || type.IsStruct()) {
+    const auto& members =
+        type.IsTuple() ? type.AsTuple().members() : type.AsStruct().members();
+    XLS_RETURN_IF_ERROR(ValidateTupleShape(value, type, members.size()));
     std::vector<InterpValue> results;
-    for (int64_t i = 0; i < tuple_size; ++i) {
-      const InterpValue& e = value.GetValuesOrDie()[i];
-      const Type& t = tuple_type->GetMemberType(i);
-      XLS_ASSIGN_OR_RETURN(InterpValue converted, SignConvertValue(t, e));
-      results.push_back(converted);
+    results.reserve(members.size());
+    for (int64_t i = 0; i < members.size(); ++i) {
+      XLS_ASSIGN_OR_RETURN(
+          InterpValue converted,
+          SignConvertValue(*members.at(i), value.GetValuesOrDie().at(i)));
+      results.push_back(std::move(converted));
     }
     return InterpValue::MakeTuple(std::move(results));
   }
@@ -1292,8 +1216,9 @@ namespace {
 
 // Check nested constructors at their outermost owning sum when requested.
 // Validating every intermediate subtree would make a linear chain quadratic.
-absl::StatusOr<InterpValue> ValueToInterpValueImpl(
-    const Value& v, const Type* type, SumValidation sum_validation) {
+absl::StatusOr<InterpValue> ValueToInterpValueImpl(const Value& v,
+                                                   const Type* type,
+                                                   ValueValidation validation) {
   if (type != nullptr && type->IsSum()) {
     const SumType& sum_type = type->AsSum();
     if (v.kind() != ValueKind::kTuple || v.elements().size() != 2 ||
@@ -1312,16 +1237,16 @@ absl::StatusOr<InterpValue> ValueToInterpValueImpl(
     }
     XLS_ASSIGN_OR_RETURN(
         InterpValue tag,
-        ValueToInterpValueImpl(v.elements().at(0), nullptr, sum_validation));
+        ValueToInterpValueImpl(v.elements().at(0), nullptr, validation));
     XLS_ASSIGN_OR_RETURN(
         InterpValue payload_slot,
         ValueToInterpValueImpl(v.elements().at(1).elements().at(0), nullptr,
-                               sum_validation));
+                               validation));
     if (!tag.IsUBits() || !payload_slot.IsUBits()) {
       return absl::InvalidArgumentError(
           "Expected raw sum tag and payload slot to be unsigned bits.");
     }
-    return DecodeRawSumValue(sum_type, tag, payload_slot, sum_validation);
+    return DecodeRawSumValue(sum_type, tag, payload_slot, validation);
   }
 
   switch (v.kind()) {
@@ -1405,8 +1330,7 @@ absl::StatusOr<InterpValue> ValueToInterpValueImpl(
       for (int64_t i = 0; i < v.elements().size(); ++i) {
         const Value& e = v.elements()[i];
         XLS_ASSIGN_OR_RETURN(
-            InterpValue iv,
-            ValueToInterpValueImpl(e, get_type(i), sum_validation));
+            InterpValue iv, ValueToInterpValueImpl(e, get_type(i), validation));
         members.push_back(iv);
       }
       if (v.kind() == ValueKind::kTuple) {
@@ -1421,9 +1345,8 @@ absl::StatusOr<InterpValue> ValueToInterpValueImpl(
 }
 
 absl::StatusOr<std::vector<InterpValue>> ParseArgsImpl(
-    std::string_view args_text,
-    absl::optional_ref<const FunctionType> fn_type,
-    SumValidation sum_validation) {
+    std::string_view args_text, absl::optional_ref<const FunctionType> fn_type,
+    ValueValidation validation) {
   args_text = absl::StripAsciiWhitespace(args_text);
   std::vector<std::string_view> pieces;
   if (!args_text.empty()) {
@@ -1442,9 +1365,9 @@ absl::StatusOr<std::vector<InterpValue>> ParseArgsImpl(
     const Type* type =
         fn_type.has_value() ? fn_type->params()[i].get() : nullptr;
     XLS_ASSIGN_OR_RETURN(InterpValue value,
-                         ValueToInterpValueImpl(raw, type, sum_validation));
+                         ValueToInterpValueImpl(raw, type, validation));
     if (type != nullptr) {
-      XLS_RETURN_IF_ERROR(ValidateValue(value, *type, sum_validation));
+      XLS_RETURN_IF_ERROR(ValidateValue(value, *type, validation));
     }
     args.push_back(std::move(value));
   }
@@ -1455,18 +1378,18 @@ absl::StatusOr<std::vector<InterpValue>> ParseArgsImpl(
 
 absl::StatusOr<InterpValue> ValueToInterpValue(const Value& v,
                                                const Type* type) {
-  return ValueToInterpValueImpl(v, type, SumValidation::kDeclaredConstructors);
+  return ValueToInterpValueImpl(v, type, ValueValidation::kStrict);
 }
 
 absl::StatusOr<std::vector<InterpValue>> ParseArgs(
     std::string_view args_text,
     absl::optional_ref<const FunctionType> fn_type) {
-  return ParseArgsImpl(args_text, fn_type, SumValidation::kDeclaredConstructors);
+  return ParseArgsImpl(args_text, fn_type, ValueValidation::kStrict);
 }
 
 absl::StatusOr<std::vector<InterpValue>> ParseArgsForEvaluation(
     std::string_view args_text, const FunctionType& fn_type) {
-  return ParseArgsImpl(args_text, fn_type, SumValidation::kRepresentation);
+  return ParseArgsImpl(args_text, fn_type, ValueValidation::kOrdinaryEnums);
 }
 
 absl::StatusOr<std::vector<std::vector<InterpValue>>> ParseArgsBatch(

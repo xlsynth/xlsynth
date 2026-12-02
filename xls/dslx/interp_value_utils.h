@@ -68,24 +68,34 @@ namespace internal {
 absl::Status ValidatePackedValueMatchesType(const InterpValue& value,
                                           const Type& type);
 
+// Checks the entire carrier, including widths, signedness and nominal enum
+// identity. Undeclared sum tags and ordinary enum codes are allowed.
+absl::Status ValidateValueShape(const InterpValue& value, const Type& type);
+
+// A reached binding also observes ordinary enum members in aggregates.
+// Sums at any depth are transported as opaque images.
+absl::Status ValidateMatchBinding(const InterpValue& value, const Type& type);
+
 // Observations of one immutable match scrutinee, discarded before its selected
 // arm executes. Paths identify tuple/struct/array or active payload members,
 // not Type objects (which may be cloned between arms). Retained payloads are
 // owned here, since the interpreter's per-arm matchee is temporary.
 // Every path must keep the same value and semantic type throughout this
-// lifetime; reusing an owner for another scrutinee could skip required checks.
+// lifetime, since cached payloads are keyed by path alone.
 class MatchValueObservation {
  public:
   using Path = std::vector<int64_t>;
 
-  // As GetSumPayloadValues, with stable storage shared by subsequent shallow
-  // and complete observations at this path. Does not inspect nested sum tags.
+  // Checks the outer constructor and decodes its payload. The pattern decides
+  // which members to observe. Storage is stable for the lifetime of this owner.
+  absl::StatusOr<const std::vector<InterpValue>*> DecodeSumPayload(
+      const SumType& type, const InterpValue& value, const Path& path);
+
+  // As above, also checking ordinary enum members as in GetSumPayloadValues.
   absl::StatusOr<const std::vector<InterpValue>*> GetSumPayloadValues(
       const SumType& type, const InterpValue& value, const Path& path);
 
-  // Validates the complete constant first, then completes/reuses validation of
-  // this scrutinee subtree before comparing meaningful values. No equality
-  // results or failed checks are retained.
+  // Uses PackedValuesEqual semantics, reusing decoded scrutinee payloads.
   absl::StatusOr<bool> EqualsConstant(const InterpValue& constant,
                                       const InterpValue& value,
                                       const Type& type, const Path& path);
@@ -93,20 +103,14 @@ class MatchValueObservation {
  private:
   friend class ValueTraversal;
 
-  // Decoding alone is not validation; a shallow check does not validate active
-  // nested tags. Complete validity is recorded only after all descendants pass.
-  enum class Validation { kNone, kShallow, kComplete };
-  struct Observation {
-    std::optional<std::vector<InterpValue>> payload;
-    Validation validation = Validation::kNone;
-  };
-  // Map nodes keep payload references stable during recursive insertion.
-  std::map<Path, Observation> observations_;
+  // Cache only decoded fields. A later strict read must check enum membership
+  // even when equality already decoded the payload. Map nodes keep references
+  // stable during recursive insertion.
+  std::map<Path, std::vector<InterpValue>> payloads_;
 };
 
-// Compares declared constructors and meaningful payloads recursively, ignoring
-// packed sum padding. Validates all active constructors in both operands, even
-// if an earlier member differs. Neither operand is rewritten.
+// Checks both complete carrier shapes, then compares tags and active fields
+// recursively. Equal undeclared tags ignore the slot. Enums compare by bits.
 absl::StatusOr<bool> PackedValuesEqual(const InterpValue& lhs,
                                        const InterpValue& rhs,
                                        const Type& type);
@@ -158,10 +162,10 @@ absl::StatusOr<InterpValue> CreateSumValue(
 absl::StatusOr<std::vector<InterpValue>> GetSumPayloadValues(
     const SumType& type, const InterpValue& value);
 
-// Compares declared constructors and meaningful payloads recursively, ignoring
-// sum padding. Validates all active constructors in both operands, even if an
-// earlier member differs. Does not change raw InterpValue equality or hashing
-// and never rewrites either operand.
+// Checks both complete carrier shapes. Different sum tags compare unequal,
+// equal undeclared tags compare equal, and equal declared tags compare only
+// their active fields recursively. Numeric enums compare by bits. Neither
+// operand is rewritten.
 absl::StatusOr<bool> SemanticValuesEqual(const InterpValue& lhs,
                                          const InterpValue& rhs,
                                          const Type& type);
@@ -177,15 +181,14 @@ absl::StatusOr<std::optional<int64_t>> FindFirstDifferingIndex(
     absl::Span<const InterpValue> lhs, absl::Span<const InterpValue> rhs,
     const Type& element_type);
 
-// Converts the values to matched the signedness of the concrete type.
-//
-// Converts bits-typed Values contained within the given Value to match the
-// signedness of the Type. Examples:
+// Restores signedness and enum identity recursively for replay. Tuples and
+// data structs require one tuple element per declared member. Packed sum
+// images retain their exact bits. Examples:
 //
 // invocation: sign_convert_value(s8, u8:64)
 // returns: s8:64
 //
-// invocation: sign_convert_value(s3, u8:7)
+// invocation: sign_convert_value(s3, u3:7)
 // returns: s3:-1
 //
 // invocation: sign_convert_value((s8, u8), (u8:42, u8:10))

@@ -389,6 +389,17 @@ std::string BytecodesToString(absl::Span<const Bytecode> bytecodes,
   return MatchArmItem(Kind::kTuple, std::move(elements));
 }
 
+/* static */ const Type& Bytecode::MatchArmItem::GetAggregateMemberType(
+    const Type& type, int64_t index) {
+  if (type.IsArray()) {
+    return type.AsArray().element_type();
+  } else if (type.IsTuple()) {
+    return type.AsTuple().GetMemberType(index);
+  } else {
+    return type.AsStruct().GetMemberType(index);
+  }
+}
+
 /* static */ Bytecode::MatchArmItem Bytecode::MatchArmItem::MakeWildcard() {
   return MatchArmItem(Kind::kWildcard);
 }
@@ -404,7 +415,7 @@ std::string BytecodesToString(absl::Span<const Bytecode> bytecodes,
 
 /* static */ Bytecode::MatchArmItem Bytecode::MatchArmItem::MakeSum(
     const SumType* sum_type, int64_t variant_index,
-    std::vector<SumPayloadPatternItem> payload_items) {
+    std::vector<MatchArmItem> payload_items) {
   CHECK(sum_type != nullptr);
   CHECK_GE(variant_index, 0);
   CHECK_LT(variant_index, sum_type->variant_count());
@@ -506,12 +517,12 @@ std::string Bytecode::MatchArmItem::ToString() const {
           sum_data.sum_type->variants().at(sum_data.variant_index);
       std::vector<std::string> pieces;
       pieces.reserve(sum_data.payload_items.size());
-      for (const SumPayloadPatternItem& item : sum_data.payload_items) {
+      for (int64_t i = 0; i < sum_data.payload_items.size(); ++i) {
+        const MatchArmItem& item = sum_data.payload_items[i];
         pieces.push_back(
             variant.is_struct()
-                ? absl::StrCat(variant.GetMemberName(item.member_index), ": ",
-                               item.pattern.ToString())
-                : item.pattern.ToString());
+                ? absl::StrCat(variant.GetMemberName(i), ": ", item.ToString())
+                : item.ToString());
       }
       return absl::StrCat("sum: ", sum_data.sum_type->ToString(),
                           "::", variant.variant().identifier(), "(",

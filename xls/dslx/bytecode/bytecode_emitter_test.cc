@@ -295,6 +295,28 @@ fn classify(x: Message) -> u8 {
   EXPECT_TRUE(found_request_pattern);
 }
 
+TEST(BytecodeEmitterTest, NamedPayloadStoresBeforeLoadingARepeatedName) {
+  constexpr std::string_view kProgram = R"(
+enum Inner: u2 { Byte(u8) = 0, End = 1 }
+enum Message: u2 { Pair { left: Inner, right: Inner } = 0, Unit = 1 }
+
+fn pick(x: Message) -> Inner {
+  match x {
+    Message::Pair { right: n, left: n } => n,
+    _ => Inner::End,
+  }
+}
+)";
+  ImportData import_data(CreateImportDataForTest());
+  XLS_ASSERT_OK_AND_ASSIGN(std::unique_ptr<BytecodeFunction> bf,
+                           EmitBytecodes(&import_data, kProgram, "pick"));
+
+  // Sorting the fields after allocating slots would load n before its store.
+  EXPECT_THAT(BytecodesToString(bf->bytecodes(), /*source_locs=*/false,
+                                import_data.file_table()),
+              testing::HasSubstr("::Pair(left: store:1, right: load:1)"));
+}
+
 TEST(BytecodeEmitterTest, DestructuringLet) {
   constexpr std::string_view kProgram = R"(
 fn has_tuple_pattern() -> (u32, u64, uN[128]) {
