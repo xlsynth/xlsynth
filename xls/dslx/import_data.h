@@ -203,6 +203,24 @@ class ImportData {
   // Returns whether an `InferenceTable` for the corpus has been created yet.
   bool HasInferenceTable() const { return inference_table_ != nullptr; }
 
+  // Constant definitions are collected from the complete module before type
+  // resolution. Opaque installed modules can have definitions of their own.
+  void NotePopulatedBuiltinStubs() { populated_builtin_stubs_ = true; }
+  void NoteConstantDefinition(const Module* owner) {
+    if (first_constant_owner_ == nullptr) {
+      first_constant_owner_ = owner;
+    } else if (first_constant_owner_ != owner) {
+      multiple_constant_owners_ = true;
+    }
+  }
+  bool CanRuleOutForeignConstantDefinitions(const Module* module) const {
+    return populated_builtin_stubs_ && !multiple_constant_owners_ &&
+           (first_constant_owner_ == nullptr ||
+            first_constant_owner_ == module) &&
+           builtin_stubs_module_ != nullptr && modules_.size() == 1 &&
+           discarded_modules_.empty();
+  }
+
   // Sets the `InferenceTableConverter` for the given module. This is for use by
   // type inference v2 during the process of typechecking a corpus.
   void SetInferenceTableConverter(Module* module,
@@ -395,6 +413,9 @@ class ImportData {
   absl::flat_hash_map<Module*, InferenceTableConverter*>
       module_to_inference_table_converter_;
   Module* builtin_stubs_module_ = nullptr;
+  bool populated_builtin_stubs_ = false;
+  const Module* first_constant_owner_ = nullptr;
+  bool multiple_constant_owners_ = false;
 
   std::unique_ptr<TraitDeriver> builtin_trait_deriver_;
 
