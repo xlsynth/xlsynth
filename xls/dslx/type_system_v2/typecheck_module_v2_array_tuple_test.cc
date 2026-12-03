@@ -74,6 +74,43 @@ TEST(TypecheckV2Test, ConcatOfBitsLiterals) {
   EXPECT_THAT("const X = u8:3 ++ u1:1;", TopNodeHasType("uN[9]"));
 }
 
+TEST(TypecheckV2Test, NestedConcatOfExplicitWidthSlices) {
+  EXPECT_THAT(R"(
+fn f(x: u32, off: u8) -> u9 {
+  x[off+:uN[3]] ++ x[0+:u2] ++ x[1+:u4]
+}
+const X = f(u32:379, u8:1);
+)", TypecheckSucceeds(HasNodeWithType("X", "uN[9]")));
+}
+
+TEST(TypecheckV2Test, ExplicitConcatWidthStillChecksOperands) {
+  EXPECT_THAT(R"(
+fn f(x: (u8, u8)) -> u2 { x[0+:u1] ++ x[1+:u1] }
+)", TypecheckFails(HasSubstr("Expected a bits-like type")));
+  EXPECT_THAT(R"(
+fn f(x: u8) -> u4 { x[0+:s2] ++ x[1+:u2] }
+)", TypecheckFails(HasSubstr("unsigned bits")));
+}
+
+TEST(TypecheckV2Test, ExplicitConcatWidthBounds) {
+  EXPECT_THAT(R"(
+fn f(x: u8) -> u1 { x[0+:uN[0]] ++ x[1+:u1] }
+const X = f(u8:0);
+)", TypecheckSucceeds(HasNodeWithType("X", "uN[1]")));
+  EXPECT_THAT(R"(
+fn f(x: uN[500001]) -> uN[1000000] {
+  x[0+:uN[500001]] ++ x[0+:uN[500000]]
+}
+)", TypecheckFails(HasSubstr("size mismatch")));
+}
+
+TEST(TypecheckV2Test, ConcatOfParametricWidthSlices) {
+  EXPECT_THAT(R"(
+fn f<N: u32>(x: u32) -> uN[N + N] { x[0+:uN[N]] ++ x[1+:uN[N]] }
+const X = f<u32:4>(u32:0);
+)", TypecheckSucceeds(HasNodeWithType("X", "uN[8]")));
+}
+
 TEST(TypecheckV2Test, ConcatWithSignedBitsLhsFails) {
   EXPECT_THAT(
       "const X = s8:3 ++ u1:1;",
