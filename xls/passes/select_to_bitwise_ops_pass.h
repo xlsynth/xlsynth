@@ -47,6 +47,11 @@ namespace xls {
 //    analyses reason through less easily, so it is deferred until after those
 //    analyses (e.g. conditional specialization) have already run.
 //
+// For a zero test on x, the pass also drops the redundant mask on x or
+// its slices in the nonzero arm. For example, (x != 0) ? x : y becomes
+// x | (y & sign_ext(x == 0)). Running late lets conditional specialization
+// simplify y under x == 0 first.
+//
 // Runs only at optimization levels where split-based rewrites are enabled
 // (SplitsEnabled).
 //

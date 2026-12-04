@@ -14,6 +14,7 @@
 
 #include "xls/passes/select_to_bitwise_ops_pass.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <utility>
@@ -228,21 +229,10 @@ std::optional<XorCasePattern> MatchXorCase(Node* xor_arm, Node* other_arm,
 // applies as long as they provably differ by a fully-known constant; see
 // TryFoldXorDelta above.
 //
-absl::StatusOr<bool> MaybeConvertSelectToBitwiseOps(
-    Node* node, const QueryEngine& query_engine) {
-  if (!node->GetType()->IsBits()) {
-    return false;
-  }
-
-  // Determine the selector and two arms of the binary mux.
-  XLS_ASSIGN_OR_RETURN(std::optional<BinarySelectView> mux,
-                       MatchBinarySelectLike(node));
-  if (!mux.has_value()) {
-    return false;
-  }
-  Node* selector = mux->selector;
-  Node* on_false = mux->on_false;
-  Node* on_true = mux->on_true;
+absl::StatusOr<bool> MaybeConvertXorSelect(Node* node,
+                                           const BinarySelectView& mux,
+                                           const QueryEngine& query_engine) {
+  auto [selector, on_false, on_true] = mux;
 
   // Find a pair (base, c) such that one arm is `xor(base, c)` and the other
   // arm is `base`. `xor_arm_is_case_one` records whether the xor arm is
@@ -327,6 +317,138 @@ absl::StatusOr<bool> MaybeConvertSelectToBitwiseOps(
   return true;
 }
 
+// A binary test may use either polarity. Avoid creating a second NOT when
+// the original predicate is already inverted.
+absl::StatusOr<Node*> PredicateForValue(Node* bit, bool value) {
+  if (value) {
+    return bit;
+  }
+  if (bit->op() == Op::kNot) {
+    return bit->operand(0);
+  }
+  return bit->function_base()->MakeNode<UnOp>(bit->loc(), bit, Op::kNot);
+}
+
+absl::StatusOr<Node*> MaskValue(Node* value, Node* enable) {
+  if (value->BitCountOrDie() == 0) {
+    return value;
+  }
+  FunctionBase* f = value->function_base();
+  Node* mask = enable;
+  if (value->BitCountOrDie() > 1) {
+    XLS_ASSIGN_OR_RETURN(
+        mask, f->MakeNode<ExtendOp>(value->loc(), enable,
+                                    value->BitCountOrDie(), Op::kSignExt));
+  }
+  return f->MakeNode<NaryOp>(value->loc(), std::vector<Node*>{value, mask},
+                             Op::kAnd);
+}
+
+// Return the nonzero arm with masks only on pieces unrelated to x. Return
+// nullptr if no mask can be removed.
+absl::StatusOr<Node*> SimplifyNonzeroArm(Node* arm, Node* x, Node* selector,
+                                         bool nonzero_when_true) {
+  auto from_x = [x](Node* n) {
+    return n == x || (n->Is<BitSlice>() && n->operand(0) == x);
+  };
+  if (from_x(arm)) {
+    return arm;
+  }
+  if (!arm->Is<Concat>() ||
+      std::none_of(arm->operands().begin(), arm->operands().end(), from_x)) {
+    return nullptr;
+  }
+  Node* enabled = nullptr;
+  std::vector<Node*> pieces(arm->operands().begin(), arm->operands().end());
+  for (Node*& piece : pieces) {
+    if (from_x(piece)) {
+      continue;
+    }
+    if (enabled == nullptr) {
+      XLS_ASSIGN_OR_RETURN(enabled,
+                           PredicateForValue(selector, nonzero_when_true));
+    }
+    XLS_ASSIGN_OR_RETURN(piece, MaskValue(piece, enabled));
+  }
+  if (enabled == nullptr) {
+    return arm;
+  }
+  return arm->function_base()->MakeNode<Concat>(arm->loc(), pieces);
+}
+
+// (x != 0) ? x : fallback = x | (fallback & sign_ext(x == 0)).
+// Every slice of x is also zero on the fallback arm. Drop its mask even
+// inside a concat so overlapping selects compute the same bits.
+absl::StatusOr<bool> MaybeFactorZeroTest(
+    Node* node, const std::optional<BinarySelectView>& mux,
+    absl::flat_hash_map<std::pair<Node*, Node*>, Node*>& masked_fallbacks) {
+  // New nodes would need stage assignments in scheduled IR.
+  if (node->function_base()->IsScheduled()) {
+    return false;
+  }
+
+  Node* x;
+  Node* fallback;
+  Node* nonzero;
+  bool zero_when_true = false;
+  if (mux.has_value()) {
+    if (mux->on_false == mux->on_true) {
+      return false;
+    }
+    const bool inverted = mux->selector->op() == Op::kNot;
+    Node* test = inverted ? mux->selector->operand(0) : mux->selector;
+    if (test->op() == Op::kOrReduce) {
+      x = test->operand(0);
+    } else if (test->OpIn({Op::kEq, Op::kNe}) &&
+               IsLiteralZero(test->operand(1))) {
+      x = test->operand(0);
+    } else if (test->OpIn({Op::kEq, Op::kNe}) &&
+               IsLiteralZero(test->operand(0))) {
+      x = test->operand(1);
+    } else {
+      return false;
+    }
+    zero_when_true = (test->op() == Op::kEq) != inverted;
+    fallback = zero_when_true ? mux->on_true : mux->on_false;
+    Node* arm = zero_when_true ? mux->on_false : mux->on_true;
+    XLS_ASSIGN_OR_RETURN(
+        nonzero, SimplifyNonzeroArm(arm, x, mux->selector, !zero_when_true));
+    if (nonzero == nullptr) {
+      return false;
+    }
+  } else {
+    // An indexed select can express the same test by returning its index
+    // for every nonzero case.
+    Select* sel = node->As<Select>();
+    x = sel->selector();
+    if (sel->cases().empty() || x->GetType() != sel->GetType() ||
+        sel->get_case(0) == x || sel->default_value().value_or(x) != x) {
+      return false;
+    }
+    for (Node* arm : sel->cases().subspan(1)) {
+      if (arm != x) {
+        return false;
+      }
+    }
+    fallback = sel->get_case(0);
+    nonzero = x;
+  }
+
+  // This pass runs after CSE. Share the masked fallback across selects.
+  Node*& masked = masked_fallbacks[{x, fallback}];
+  if (masked == nullptr) {
+    XLS_ASSIGN_OR_RETURN(Node * zero,
+                         mux.has_value()
+                             ? PredicateForValue(mux->selector, zero_when_true)
+                             : CompareLiteral(x, 0, Op::kEq));
+    XLS_ASSIGN_OR_RETURN(masked, MaskValue(fallback, zero));
+  }
+  XLS_RETURN_IF_ERROR(node->ReplaceUsesWithNew<NaryOp>(
+                              std::vector<Node*>{nonzero, masked}, Op::kOr)
+                          .status());
+  return true;
+}
+
 }  // namespace
 
 absl::StatusOr<bool> SelectToBitwiseOpsPass::RunOnFunctionBaseInternal(
@@ -336,22 +458,32 @@ absl::StatusOr<bool> SelectToBitwiseOpsPass::RunOnFunctionBaseInternal(
     return false;
   }
 
-  // The rewrite only needs to prove arms fully known; ternary analysis is
-  // sufficient for that and is much cheaper than range analysis.
+  // Ternary analysis suffices to find known XOR deltas.
   auto query_engine = UnionQueryEngine::Of(
       StatelessQueryEngine(),
       context.SharedQueryEngine<LazyTernaryQueryEngine>(func));
   XLS_RETURN_IF_ERROR(query_engine.Populate(func).status());
 
-  // The rewrite produces xor/and/sign-ext nodes and never another select, so a
-  // single pass over the original node list is sufficient.
+  absl::flat_hash_map<std::pair<Node*, Node*>, Node*> masked_fallbacks;
   XLS_ASSIGN_OR_RETURN(std::vector<Node*> topo_sort_nodes,
                        context.TopoSort(func));
   bool changed = false;
   for (Node* node : topo_sort_nodes) {
-    XLS_ASSIGN_OR_RETURN(bool node_changed,
-                         MaybeConvertSelectToBitwiseOps(node, query_engine));
-    changed = changed || node_changed;
+    if (!node->GetType()->IsBits()) {
+      continue;
+    }
+    XLS_ASSIGN_OR_RETURN(std::optional<BinarySelectView> mux,
+                         MatchBinarySelectLike(node));
+    bool node_changed = false;
+    if (mux.has_value()) {
+      XLS_ASSIGN_OR_RETURN(node_changed,
+                           MaybeConvertXorSelect(node, *mux, query_engine));
+    }
+    if (!node_changed && (mux.has_value() || node->Is<Select>())) {
+      XLS_ASSIGN_OR_RETURN(node_changed,
+                           MaybeFactorZeroTest(node, mux, masked_fallbacks));
+    }
+    changed |= node_changed;
   }
   return changed;
 }

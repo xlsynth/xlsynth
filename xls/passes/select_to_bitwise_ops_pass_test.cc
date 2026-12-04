@@ -27,6 +27,7 @@
 #include "xls/ir/ir_matcher.h"
 #include "xls/ir/ir_test_base.h"
 #include "xls/ir/package.h"
+#include "xls/ir/scheduled_builder.h"
 #include "xls/passes/optimization_pass.h"
 #include "xls/passes/pass_base.h"
 #include "xls/solvers/ir_equivalence_testutils.h"
@@ -48,6 +49,98 @@ class SelectToBitwiseOpsPassTest : public IrTestBase {
                                                       context);
   }
 };
+
+TEST_F(SelectToBitwiseOpsPassTest, ZeroTestSelect) {
+  for (bool inverted : {false, true}) {
+    auto p = CreatePackage();
+    FunctionBuilder b("f", p.get());
+    BValue x = b.Param("x", p->GetBitsType(3));
+    BValue y = b.Param("y", p->GetBitsType(3));
+    BValue zero = b.Literal(UBits(0, 3));
+    BValue test = inverted ? b.Not(b.Ne(x, zero)) : b.Eq(zero, x);
+    BValue wrong = b.Select(test, x, y);  // Wrong polarity.
+    BValue right = b.Select(test, {x}, /*default_value=*/std::optional(y));
+    b.Tuple({right, wrong});
+    XLS_ASSERT_OK_AND_ASSIGN(Function * f, b.Build());
+
+    solvers::ScopedVerifyEquivalence equivalent(f);
+    EXPECT_THAT(Run(f), IsOkAndHolds(true));
+    EXPECT_THAT(
+        f->return_value(),
+        m::Tuple(m::Or(x.node(), m::And(y.node(), m::SignExt(test.node()))),
+                 wrong.node()));
+  }
+}
+
+TEST_F(SelectToBitwiseOpsPassTest, IndexedZeroFallback) {
+  auto p = CreatePackage();
+  FunctionBuilder b("f", p.get());
+  BValue x = b.Param("x", p->GetBitsType(128));
+  BValue y = b.Param("y", p->GetBitsType(128));
+  BValue match = b.Select(x, {y, x}, x);
+  BValue wrong_case = b.Select(x, {y, y}, x);
+  BValue wrong_default = b.Select(x, {y, x}, y);
+  b.Tuple({match, wrong_case, wrong_default});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, b.Build());
+
+  solvers::ScopedVerifyEquivalence equivalent(f);
+  EXPECT_THAT(Run(f), IsOkAndHolds(true));
+  auto mask = m::SignExt(m::Eq(x.node(), m::Literal(0)));
+  EXPECT_THAT(f->return_value(),
+              m::Tuple(m::Or(x.node(), m::And(y.node(), mask)),
+                       wrong_case.node(), wrong_default.node()));
+}
+
+TEST_F(SelectToBitwiseOpsPassTest, ZeroTestSliceSharing) {
+  auto p = CreatePackage();
+  FunctionBuilder b("f", p.get());
+  BValue x = b.Param("x", p->GetBitsType(4));
+  BValue y = b.Param("y", p->GetBitsType(4));
+  BValue t = b.Param("t", p->GetBitsType(1));
+  BValue nz = b.OrReduce(x);
+  BValue low = b.BitSlice(x, 0, 3);
+  BValue partial = b.Select(nz, b.Concat({t, low}), y);
+  BValue whole = b.PrioritySelect(nz, {x}, y);
+  b.Tuple({partial, whole});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, b.Build());
+
+  solvers::ScopedVerifyEquivalence equivalent(f);
+  EXPECT_THAT(Run(f), IsOkAndHolds(true));
+  auto* whole_result = f->return_value()->operand(1);
+  ASSERT_THAT(whole_result, m::Or(x.node(), m::And()));
+  auto* masked = whole_result->operand(1);
+  EXPECT_THAT(masked, m::And(y.node(), m::SignExt(m::Not(nz.node()))));
+  EXPECT_THAT(f->return_value(),
+              m::Tuple(m::Or(m::Concat(m::And(t.node(), nz.node()), low.node()),
+                             masked),
+                       m::Or(x.node(), masked)));
+}
+
+TEST_F(SelectToBitwiseOpsPassTest, ZeroTestSliceOfWiderWord) {
+  auto p = CreatePackage();
+  FunctionBuilder b("f", p.get());
+  BValue x = b.Param("x", p->GetBitsType(8));
+  BValue y = b.Param("y", p->GetBitsType(3));
+  BValue zero = b.Eq(x, b.Literal(UBits(0, 8)));
+  BValue slice = b.BitSlice(x, 2, 3);
+  b.Select(zero, y, slice);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, b.Build());
+
+  solvers::ScopedVerifyEquivalence equivalent(f);
+  EXPECT_THAT(Run(f), IsOkAndHolds(true));
+  EXPECT_THAT(f->return_value(),
+              m::Or(slice.node(), m::And(y.node(), m::SignExt(zero.node()))));
+}
+
+TEST_F(SelectToBitwiseOpsPassTest, PreserveScheduledZeroTest) {
+  auto p = CreatePackage();
+  ScheduledFunctionBuilder b("f", p.get());
+  BValue x = b.Param("x", p->GetBitsType(3));
+  BValue y = b.Param("y", p->GetBitsType(3));
+  b.Select(b.OrReduce(x), x, y);
+  XLS_ASSERT_OK_AND_ASSIGN(ScheduledFunction * f, b.Build());
+  EXPECT_THAT(Run(f), IsOkAndHolds(false));
+}
 
 TEST_F(SelectToBitwiseOpsPassTest, SelectWithConstantXorCaseCrcShift) {
   auto p = CreatePackage();
