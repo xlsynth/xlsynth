@@ -21,9 +21,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
-#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "xls/common/status/status_macros.h"
@@ -34,6 +32,7 @@
 #include "xls/ir/node_util.h"
 #include "xls/ir/nodes.h"
 #include "xls/ir/op.h"
+#include "xls/ir/type.h"
 #include "xls/ir/value.h"
 #include "xls/passes/lazy_ternary_query_engine.h"
 #include "xls/passes/optimization_pass.h"
@@ -45,10 +44,7 @@
 namespace xls {
 namespace {
 
-// Depth cap for the xor-delta fold below: together with the `visited` set,
-// recursion stays bounded so that deeply nested (or adversarially shaped) IR
-// cannot exhaust the stack. A fold that would exceed the cap is a conservative
-// miss, never an incorrect answer.
+// Bound recursion even when every pair of nodes is distinct.
 constexpr int64_t kMaxXorFoldDepth = 1000;
 
 // Flattens `node` into its non-concat pieces, most-significant first: the same
@@ -85,11 +81,7 @@ void FlattenConcats(Node* node, std::vector<Node*>& pieces) {
 // the query engine for fully-known pieces, and pieces together the full-width
 // difference.
 //
-// The fold is recursive but bounded: `depth` is capped at kMaxXorFoldDepth, and
-// `visited` guarantees that each distinct (a, b) pair is folded at most once
-// per top-level call, with the first occurrence winning. Shared sub-structure
-// or overly deep inputs therefore yield a conservative miss rather than
-// unbounded work.
+// Memoize each pair of nodes so shared subexpressions are folded only once.
 std::optional<Bits> TryFoldXorDelta(
     Node* a, Node* b, const QueryEngine& query_engine,
     absl::flat_hash_map<std::pair<Node*, Node*>, std::optional<Bits>>& memo,
@@ -344,19 +336,35 @@ absl::StatusOr<Node*> MaskValue(Node* value, Node* enable) {
                              Op::kAnd);
 }
 
-// Return the nonzero arm with masks only on pieces unrelated to x. Return
-// nullptr if no mask can be removed.
-absl::StatusOr<Node*> SimplifyNonzeroArm(Node* arm, Node* x, Node* selector,
-                                         bool nonzero_when_true) {
-  auto from_x = [x](Node* n) {
-    return n == x || (n->Is<BitSlice>() && n->operand(0) == x);
-  };
+// Follow the data operand through operations that copy bits or insert zeros.
+// For shifts and dynamic slices, only the data needs to be zero. The amount
+// can be arbitrary. If the tested word is a concat, each operand is zero
+// when the word is zero.
+bool IsZeroWhenWordIsZero(Node* value, Node* word) {
+  while (true) {
+    if (value == word || (word->Is<Concat>() && value->HasUser(word))) {
+      return true;
+    }
+    if (!value->OpIn({Op::kBitSlice, Op::kDynamicBitSlice, Op::kReverse,
+                      Op::kSignExt, Op::kZeroExt, Op::kShll, Op::kShrl,
+                      Op::kShra})) {
+      return false;
+    }
+    value = value->operand(0);
+  }
+}
+
+// Keep the nonzero mask on unrelated pieces. If no mask can be removed,
+// leave the select intact.
+absl::StatusOr<std::optional<Node*>> SimplifyNonzeroArm(
+    Node* arm, Node* x, Node* selector, bool nonzero_when_true) {
+  auto from_x = [x](Node* n) { return IsZeroWhenWordIsZero(n, x); };
   if (from_x(arm)) {
     return arm;
   }
   if (!arm->Is<Concat>() ||
       std::none_of(arm->operands().begin(), arm->operands().end(), from_x)) {
-    return nullptr;
+    return std::nullopt;
   }
   Node* enabled = nullptr;
   std::vector<Node*> pieces(arm->operands().begin(), arm->operands().end());
@@ -377,8 +385,8 @@ absl::StatusOr<Node*> SimplifyNonzeroArm(Node* arm, Node* x, Node* selector,
 }
 
 // (x != 0) ? x : fallback = x | (fallback & sign_ext(x == 0)).
-// Every slice of x is also zero on the fallback arm. Drop its mask even
-// inside a concat so overlapping selects compute the same bits.
+// Drop redundant masks even inside a concat so overlapping selects can
+// share the bits they have in common.
 absl::StatusOr<bool> MaybeFactorZeroTest(
     Node* node, const std::optional<BinarySelectView>& mux,
     absl::flat_hash_map<std::pair<Node*, Node*>, Node*>& masked_fallbacks) {
@@ -412,10 +420,12 @@ absl::StatusOr<bool> MaybeFactorZeroTest(
     fallback = zero_when_true ? mux->on_true : mux->on_false;
     Node* arm = zero_when_true ? mux->on_false : mux->on_true;
     XLS_ASSIGN_OR_RETURN(
-        nonzero, SimplifyNonzeroArm(arm, x, mux->selector, !zero_when_true));
-    if (nonzero == nullptr) {
+        std::optional<Node*> simplified,
+        SimplifyNonzeroArm(arm, x, mux->selector, !zero_when_true));
+    if (!simplified.has_value()) {
       return false;
     }
+    nonzero = *simplified;
   } else {
     // An indexed select can express the same test by returning its index
     // for every nonzero case.

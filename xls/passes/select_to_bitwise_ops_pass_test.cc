@@ -16,16 +16,18 @@
 
 #include <optional>
 
-#include "gmock/gmock.h"
-#include "gtest/gtest.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
 #include "xls/common/status/matchers.h"
 #include "xls/ir/bits.h"
 #include "xls/ir/function.h"
+#include "xls/ir/function_base.h"
 #include "xls/ir/function_builder.h"
 #include "xls/ir/ir_matcher.h"
 #include "xls/ir/ir_test_base.h"
+#include "xls/ir/node.h"
 #include "xls/ir/package.h"
 #include "xls/ir/scheduled_builder.h"
 #include "xls/passes/optimization_pass.h"
@@ -99,7 +101,7 @@ TEST_F(SelectToBitwiseOpsPassTest, ZeroTestSliceSharing) {
   BValue t = b.Param("t", p->GetBitsType(1));
   BValue nz = b.OrReduce(x);
   BValue low = b.BitSlice(x, 0, 3);
-  BValue partial = b.Select(nz, b.Concat({t, low}), y);
+  BValue partial = b.Select(b.Not(nz), y, b.Concat({t, low}));
   BValue whole = b.PrioritySelect(nz, {x}, y);
   b.Tuple({partial, whole});
   XLS_ASSERT_OK_AND_ASSIGN(Function * f, b.Build());
@@ -130,6 +132,64 @@ TEST_F(SelectToBitwiseOpsPassTest, ZeroTestSliceOfWiderWord) {
   EXPECT_THAT(Run(f), IsOkAndHolds(true));
   EXPECT_THAT(f->return_value(),
               m::Or(slice.node(), m::And(y.node(), m::SignExt(zero.node()))));
+}
+
+TEST_F(SelectToBitwiseOpsPassTest, ZeroTestThroughExtensionAndReversal) {
+  auto p = CreatePackage();
+  FunctionBuilder b("f", p.get());
+  BValue x = b.Param("x", p->GetBitsType(4));
+  BValue y = b.Param("y", p->GetBitsType(4));
+  BValue nz = b.OrReduce(x);
+  BValue extended = b.SignExtend(b.BitSlice(x, 0, 3), 4);
+  BValue rx = b.Reverse(x);
+  BValue ry = b.Reverse(y);
+  // Rewriting only the first select would lose sharing with the other two.
+  b.Tuple(
+      {b.Select(nz, x, y), b.Select(nz, extended, y), b.Select(nz, rx, ry)});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, b.Build());
+
+  solvers::ScopedVerifyEquivalence equivalent(f);
+  ASSERT_THAT(Run(f), IsOkAndHolds(true));
+  Node* whole = f->return_value()->operand(0);
+  ASSERT_THAT(whole, m::Or(x.node(), m::And(y.node(), m::SignExt())));
+  EXPECT_THAT(f->return_value(),
+              m::Tuple(whole, m::Or(extended.node(), whole->operand(1)),
+                       m::Or(rx.node(), m::And(ry.node(), m::SignExt()))));
+}
+
+TEST_F(SelectToBitwiseOpsPassTest, ZeroTestOfConcatenation) {
+  auto p = CreatePackage();
+  FunctionBuilder b("f", p.get());
+  BValue hi = b.Param("hi", p->GetBitsType(1));
+  BValue lo = b.Param("lo", p->GetBitsType(3));
+  BValue y = b.Param("y", p->GetBitsType(4));
+  BValue nz = b.OrReduce(b.Concat({hi, lo}));
+  BValue extended = b.ZeroExtend(lo, 4);
+  b.Select(nz, extended, y);
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, b.Build());
+
+  solvers::ScopedVerifyEquivalence equivalent(f);
+  EXPECT_THAT(Run(f), IsOkAndHolds(true));
+  EXPECT_THAT(f->return_value(),
+              m::Or(extended.node(), m::And(y.node(), m::SignExt())));
+}
+
+TEST_F(SelectToBitwiseOpsPassTest, ZeroTestFollowsDataButNotShiftAmount) {
+  auto p = CreatePackage();
+  FunctionBuilder b("f", p.get());
+  BValue x = b.Param("x", p->GetBitsType(3));
+  BValue y = b.Param("y", p->GetBitsType(3));
+  BValue nz = b.OrReduce(x);
+  BValue data = b.DynamicBitSlice(b.Shra(x, y), y, 3);
+  BValue other = b.Select(nz, b.Shra(y, x), x);
+  b.Tuple({b.Select(nz, data, y), other});
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, b.Build());
+
+  solvers::ScopedVerifyEquivalence equivalent(f);
+  EXPECT_THAT(Run(f), IsOkAndHolds(true));
+  EXPECT_THAT(f->return_value(),
+              m::Tuple(m::Or(data.node(), m::And(y.node(), m::SignExt())),
+                       other.node()));
 }
 
 TEST_F(SelectToBitwiseOpsPassTest, PreserveScheduledZeroTest) {
