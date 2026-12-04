@@ -21,18 +21,19 @@
 #include <utility>
 #include <vector>
 
-#include "gmock/gmock.h"
-#include "gtest/gtest.h"
-#include "xls/common/fuzzing/fuzztest.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
+#include "xls/common/fuzzing/fuzztest.h"
 #include "xls/common/status/matchers.h"
 #include "xls/common/status/status_macros.h"
 #include "xls/examples/sample_packages.h"
 #include "xls/fuzzer/ir_fuzzer/ir_fuzz_domain.h"
 #include "xls/ir/bits.h"
+#include "xls/ir/block.h"
 #include "xls/ir/channel.h"
 #include "xls/ir/function.h"
 #include "xls/ir/function_builder.h"
@@ -42,6 +43,7 @@
 #include "xls/ir/op.h"
 #include "xls/ir/package.h"
 #include "xls/ir/proc.h"
+#include "xls/ir/register.h"
 #include "xls/ir/source_location.h"
 #include "xls/ir/state_element.h"
 #include "xls/ir/type.h"
@@ -282,6 +284,49 @@ TEST_F(OptimizationPipelineTest, SelectNegEqZero) {
   EXPECT_THAT(cmp->operand(0), m::Param("x"));
   ASSERT_TRUE(cmp->operand(1)->Is<Literal>());
   EXPECT_EQ(cmp->operand(1)->As<Literal>()->value().bits(), UBits(0, 8));
+}
+
+TEST_F(OptimizationPipelineTest, SpecializeFallbackBeforeMasking) {
+  auto p = CreatePackage();
+  FunctionBuilder b("f", p.get());
+  BValue x = b.Param("x", p->GetBitsType(8));
+  BValue y = b.Param("y", p->GetBitsType(8));
+  b.Select(b.OrReduce(x), x, b.Add(x, y));
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, b.Build());
+
+  ScopedVerifyEquivalence equivalent(f, kProverTimeout);
+  ASSERT_THAT(Run(p.get()), IsOkAndHolds(true));
+  // On the fallback arm x is zero, so the adder should disappear.
+  EXPECT_THAT(f->return_value(),
+              m::Or(m::Param("x"), m::And(m::Param("y"), m::SignExt())));
+}
+
+TEST_F(OptimizationPipelineTest, ShareZeroTestAcrossOutputAndFeedback) {
+  auto p = CreatePackage();
+  BlockBuilder b("counter", p.get());
+  b.AddClockPort("clk");
+  Type* word = p->GetBitsType(8);
+  XLS_ASSERT_OK_AND_ASSIGN(Register * reg,
+                           b.block()->AddRegister("count", word));
+  BValue count = b.RegisterRead(reg);
+  BValue seed = b.InputPort("seed", word);
+  BValue step = b.InputPort("step", word);
+  BValue current = b.Select(b.OrReduce(count), count, seed);
+  b.OutputPort("out", current);
+  b.RegisterWrite(reg, b.Add(current, step));
+  XLS_ASSERT_OK_AND_ASSIGN(Block * block, b.Build());
+  XLS_ASSERT_OK(p->SetTop(block));
+
+  ASSERT_THAT(Run(p.get()), IsOkAndHolds(true));
+  XLS_ASSERT_OK_AND_ASSIGN(OutputPort * out, block->GetOutputPort("out"));
+  XLS_ASSERT_OK_AND_ASSIGN(RegisterWrite * write,
+                           block->GetUniqueRegisterWrite(reg));
+  auto state = m::RegisterRead("count");
+  EXPECT_THAT(out, m::OutputPort(m::Or(
+                       state, m::And(m::InputPort("seed"),
+                                     m::SignExt(m::Not(m::OrReduce(state)))))));
+  EXPECT_THAT(write, m::RegisterWrite("count", m::Add(out->operand(0),
+                                                      m::InputPort("step"))));
 }
 
 TEST_F(OptimizationPipelineTest, SelectNegNeZero) {
