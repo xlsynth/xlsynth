@@ -345,59 +345,6 @@ void WarnOnSystemVerilogKeywordStructMemberName(
   }
 }
 
-// Checks whether an expression may have side-effects. It may have
-// false-positives, for example an invocation may actually have no side-effects,
-// but because we do not recursively look into the callee, we conservatively
-// mark it as potentially side-effect causing. Conversely, if an expression is
-// determined to have no side-effects, it is definitely useless and thus should
-// be flagged.
-class SideEffectExpressionFinder : public AstNodeVisitorWithDefault {
- public:
-  explicit SideEffectExpressionFinder(const ImportData& import_data)
-      : import_data_(import_data), has_side_effect_(false) {}
-
-  absl::Status HandleInvocation(const Invocation* node) override {
-    XLS_ASSIGN_OR_RETURN(std::optional<SumConstructorRef> constructor,
-                         ResolveSumConstructor(node, import_data_));
-    if (constructor.has_value()) {
-      for (const Expr* arg : node->args()) {
-        XLS_RETURN_IF_ERROR(arg->Accept(this));
-      }
-      return absl::OkStatus();
-    } else {
-      has_side_effect_ = true;
-      return absl::OkStatus();
-    }
-  }
-
-  absl::Status HandleSpawn(const Spawn* node) override {
-    has_side_effect_ = true;
-    return absl::OkStatus();
-  }
-
-  absl::Status HandleFormatMacro(const FormatMacro* node) override {
-    has_side_effect_ = true;
-    return absl::OkStatus();
-  }
-
-  absl::Status DefaultHandler(const AstNode* node) override {
-    for (const AstNode* child : node->GetChildren(/*want_types=*/false)) {
-      XLS_RETURN_IF_ERROR(child->Accept(this));
-      // We only need to find one side-effect.
-      if (has_side_effect_) {
-        return absl::OkStatus();
-      }
-    }
-    return absl::OkStatus();
-  }
-
-  bool HasSideEffect() const { return has_side_effect_; }
-
- private:
-  const ImportData& import_data_;
-  bool has_side_effect_;
-};
-
 // An impl-style proc automatically derives the `Spawn` attribute whether the
 // user says this or not. This visitor adds it to the `derive` list for each
 // proc where not present, creating the whole `derive` attribute if necessary to
@@ -466,16 +413,31 @@ class PreTypecheckPass : public AstNodeRecursiveVisitor {
           std::holds_alternative<Expr*>(s->wrapped()) &&
           (i != node->statements().size() - 1 || node->trailing_semi());
 
-      if (should_check_useless_expression) {
-        SideEffectExpressionFinder visitor(import_data_);
-        XLS_RETURN_IF_ERROR(s->Accept(&visitor));
-        if (!visitor.HasSideEffect()) {
-          warning_collector_.Add(
-              *(s->GetSpan()), WarningKind::kUselessExpressionStatement,
-              absl::StrFormat("Expression statement `%s` appears "
-                              "useless (i.e. has no side-effects)",
-                              s->ToString()));
-        }
+      if (!should_check_useless_expression) {
+        continue;
+      }
+      // Sum constructors are pure, but their arguments may have effects.
+      // Before typechecking, conservatively treat other calls as effectful.
+      absl::Status resolution_status;
+      const bool has_side_effects = MayHaveSideEffects(
+          s,
+          [&](const Invocation* invocation) {
+            const auto constructor =
+                ResolveSumConstructor(invocation, import_data_);
+            if (!constructor.ok()) {
+              resolution_status = constructor.status();
+              return true;
+            }
+            return !constructor->has_value();
+          },
+          /*count_channel_decls=*/false);
+      XLS_RETURN_IF_ERROR(resolution_status);
+      if (!has_side_effects) {
+        warning_collector_.Add(
+            *(s->GetSpan()), WarningKind::kUselessExpressionStatement,
+            absl::StrFormat("Expression statement `%s` appears "
+                            "useless (i.e. has no side-effects)",
+                            s->ToString()));
       }
     }
     DetectUselessTrailingTuplePattern(node, warning_collector_);

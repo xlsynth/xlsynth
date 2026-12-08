@@ -331,6 +331,13 @@ class ConversionRecordVisitor : public AstNodeRecursiveVisitor {
     }
   }
 
+  absl::Status HandleLet(const Let* node) override {
+    if (CanEmitConstLiteral(node, *type_info_)) {
+      return absl::OkStatus();
+    }
+    return DefaultHandler(node);
+  }
+
   absl::Status HandleMatch(const Match* expr) override {
     if (expr->IsConst()) {
       XLS_ASSIGN_OR_RETURN(uint32_t arm_id,
