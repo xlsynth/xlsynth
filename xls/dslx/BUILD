@@ -638,11 +638,27 @@ cc_test(
         "//xls/dslx/frontend:module",
         "//xls/dslx/ir_convert:convert_options",
         "//xls/dslx/type_system:type_info",
+        "//xls/dslx/type_system_v2:populate_table",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/status:statusor",
         "@googletest//:gtest",
+    ],
+)
+
+cc_binary(
+    name = "parse_and_typecheck_benchmark",
+    testonly = True,
+    srcs = ["parse_and_typecheck_benchmark.cc"],
+    deps = [
+        ":create_import_data",
+        ":import_data",
+        ":parse_and_typecheck",
+        "//xls/common:benchmark_support",
+        "//xls/common:init_xls",
+        "@abseil-cpp//absl/strings",
+        "@google_benchmark//:benchmark",
     ],
 )
 

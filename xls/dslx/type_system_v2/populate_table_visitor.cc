@@ -162,6 +162,7 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
   }
 
   absl::Status HandleConstantDef(const ConstantDef* node) override {
+    import_data_.NoteConstantDefinition(node->name_def()->owner());
     VLOG(5) << "HandleConstantDef: " << node->ToString();
     XLS_ASSIGN_OR_RETURN(const NameRef* variable,
                          DefineTypeVariableForVariableOrConstant(node));

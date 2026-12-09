@@ -76,8 +76,10 @@ absl::Status PopulateBuiltinStubs(ImportData* import_data,
                                    builtins_type_info, builtins_path,
                                    std::move(builtins_converter),
                                    /*builtin_stubs=*/true);
-  return import_data->Put(builtin_tokens, std::move(builtins_module_info))
-      .status();
+  XLS_RETURN_IF_ERROR(
+      import_data->Put(builtin_tokens, std::move(builtins_module_info)).status());
+  import_data->NotePopulatedBuiltinStubs();
+  return absl::OkStatus();
 }
 
 absl::Status PopulateTable(InferenceTable* table, Module* module,
