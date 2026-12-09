@@ -503,21 +503,30 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
                            DefineTypeVariable(node->rhs(), "rhs"));
       XLS_RETURN_IF_ERROR(table_.SetTypeVariable(node->lhs(), lhs_variable));
       XLS_RETURN_IF_ERROR(table_.SetTypeVariable(node->rhs(), rhs_variable));
-      auto* lhs_tvta = module_.Make<TypeVariableTypeAnnotation>(lhs_variable);
-      auto* rhs_tvta = module_.Make<TypeVariableTypeAnnotation>(rhs_variable);
+      if (std::optional<int64_t> width = FixedSliceConcatWidth(node);
+          width.has_value()) {
+        // Explicit unsigned width slices determine the bit count independently
+        // of unification. The operands still undergo the normal type checks.
+        XLS_RETURN_IF_ERROR(table_.SetTypeAnnotation(
+            node, CreateUnOrSnAnnotation(module_, node->span(),
+                                         /*is_signed=*/false, *width)));
+      } else {
+        auto* lhs_tvta = module_.Make<TypeVariableTypeAnnotation>(lhs_variable);
+        auto* rhs_tvta = module_.Make<TypeVariableTypeAnnotation>(rhs_variable);
 
-      // Create the synthetic AST node for the expression, and process it.
-      Expr* sum = CreateElementCountSum(module_, lhs_tvta, rhs_tvta);
-      XLS_RETURN_IF_ERROR(DefineAndSetTypeVariable(sum, "concat_result"));
-      XLS_RETURN_IF_ERROR(sum->Accept(this));
+        // Create the synthetic AST node for the expression, and process it.
+        Expr* sum = CreateElementCountSum(module_, lhs_tvta, rhs_tvta);
+        XLS_RETURN_IF_ERROR(DefineAndSetTypeVariable(sum, "concat_result"));
+        XLS_RETURN_IF_ERROR(sum->Accept(this));
 
-      XLS_RETURN_IF_ERROR(table_.SetTypeAnnotation(
-          node, module_.Make<ArrayTypeAnnotation>(
-                    node->span(),
-                    module_.Make<ElementTypeAnnotation>(
-                        lhs_tvta, /*tuple_index=*/std::nullopt,
-                        /*allow_bit_vector_destructuring=*/true),
-                    sum)));
+        XLS_RETURN_IF_ERROR(table_.SetTypeAnnotation(
+            node, module_.Make<ArrayTypeAnnotation>(
+                      node->span(),
+                      module_.Make<ElementTypeAnnotation>(
+                          lhs_tvta, /*tuple_index=*/std::nullopt,
+                          /*allow_bit_vector_destructuring=*/true),
+                      sum)));
+      }
     } else {
       return absl::UnimplementedError(
           absl::StrCat("Type inference version 2 is a work in progress and "
@@ -2365,6 +2374,56 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
     return absl::OkStatus();
   }
 
+  // A bit-width slice has exactly the type written after `+:`. Folding the
+  // explicit widths avoids synthesizing element_count invocations at every
+  // node of a concat tree. Parametric widths and array concats keep using the
+  // general inference rule.
+  std::optional<int64_t> FixedSliceConcatWidth(const Expr* expr) {
+    if (const auto* binop = dynamic_cast<const Binop*>(expr);
+        binop != nullptr && binop->binop_kind() == BinopKind::kConcat) {
+      auto it = fixed_concat_widths_.find(binop);
+      if (it != fixed_concat_widths_.end()) {
+        return it->second;
+      }
+      std::optional<int64_t> left = FixedSliceConcatWidth(binop->lhs());
+      std::optional<int64_t> right = FixedSliceConcatWidth(binop->rhs());
+      std::optional<int64_t> sum;
+      if (left.has_value() && right.has_value() &&
+          *left + *right <= kMaxBitCount) {
+        sum = *left + *right;
+      }
+      fixed_concat_widths_.emplace(binop, sum);
+      return sum;
+    }
+
+    const auto* index = dynamic_cast<const Index*>(expr);
+    if (index == nullptr || !std::holds_alternative<WidthSlice*>(index->rhs())) {
+      return std::nullopt;
+    }
+    const TypeAnnotation* target = std::get<WidthSlice*>(index->rhs())->width();
+    auto properties = GetSignednessAndBitCount(target);
+    if (!properties.ok() ||
+        !std::holds_alternative<bool>(properties->signedness) ||
+        std::get<bool>(properties->signedness)) {
+      return std::nullopt;
+    }
+    if (std::holds_alternative<int64_t>(properties->bit_count)) {
+      return std::get<int64_t>(properties->bit_count);
+    }
+    const auto* literal =
+        dynamic_cast<const Number*>(std::get<const Expr*>(properties->bit_count));
+    if (literal == nullptr || literal->type_annotation() != nullptr ||
+        literal->number_kind() != NumberKind::kOther) {
+      return std::nullopt;
+    }
+    auto value = literal->GetAsUint64(file_table_);
+    if (!value.ok() || *value > kMaxBitCount) {
+      return std::nullopt;
+    }
+    return static_cast<int64_t>(*value);
+  }
+
+  absl::flat_hash_map<const Binop*, std::optional<int64_t>> fixed_concat_widths_;
   Module& module_;
   InferenceTable& table_;
   const FileTable& file_table_;
