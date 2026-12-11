@@ -163,6 +163,7 @@ class BlockToVerilogMainTest(absltest.TestCase):
   def test_block_ir_generates_verilog(self):
     # Use a simple combinational block IR directly.
     block_ir_file = self.create_tempfile(content=BLOCK_IR)
+    output_ir = self.create_tempfile()
     verilog_path = test_base.create_named_output_text_file('my_function.v')
     signature_path = test_base.create_named_output_text_file(
         'my_function.sig.textproto'
@@ -171,9 +172,13 @@ class BlockToVerilogMainTest(absltest.TestCase):
         BLOCK_TO_VERILOG_MAIN_PATH,
         '--alsologtostderr',
         '--output_signature_path=' + signature_path,
+        '--output_block_ir_path=' + output_ir.full_path,
         '--output_verilog_path=' + verilog_path,
         block_ir_file.full_path,
     ])
+
+    with open(output_ir.full_path, 'r') as f:
+      self.assertIn('top block my_function(', f.read())
 
     with open(verilog_path, 'r') as f:
       verilog = f.read()

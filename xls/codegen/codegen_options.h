@@ -173,6 +173,14 @@ class CodegenOptions {
                         bool active_low, bool reset_data_path);
   const std::optional<ResetProto>& reset() const { return reset_proto_; }
 
+  // In codegen 1.5, omit register resets proven unobservable. Payload outputs
+  // with a valid signal are observable only when that signal is asserted.
+  CodegenOptions& remove_redundant_resets(bool value) {
+    remove_redundant_resets_ = value;
+    return *this;
+  }
+  bool remove_redundant_resets() const { return remove_redundant_resets_; }
+
   // Returns an ResetBehavior constructed from the reset() proto.
   std::optional<ResetBehavior> GetResetBehavior() const;
 
@@ -487,6 +495,7 @@ class CodegenOptions {
   std::optional<std::string> module_name_;
   std::string output_port_name_ = "out";
   std::optional<ResetProto> reset_proto_;
+  bool remove_redundant_resets_ = false;
   std::optional<PipelineControl> pipeline_control_;
   std::optional<std::string> clock_name_;
   bool generate_combinational_ = false;

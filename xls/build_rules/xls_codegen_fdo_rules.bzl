@@ -213,6 +213,7 @@ def xls_ir_verilog_fdo_impl(ctx, src, original_input_files):
         "reset_active_low",
         "reset_asynchronous",
         "reset_data_path",
+        "remove_redundant_resets",
         "use_system_verilog",
         "separate_lines",
         "streaming_channel_data_suffix",

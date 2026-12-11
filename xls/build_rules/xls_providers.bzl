@@ -126,6 +126,7 @@ CODEGEN_FIELDS = {
     "reset_active_low": "Whether the reset signal is active low.",
     "reset_asynchronous": "Whether the reset signal is asynchronous.",
     "reset_data_path": "Whether to also reset the datapath.",
+    "remove_redundant_resets": "Remove register resets proven unobservable in codegen 1.5.",
     "use_system_verilog": "If true, emit SystemVerilog otherwise emit Verilog.",
     "separate_lines": "If true, emit every subexpression on a separate line.",
     "max_inline_depth": "The maximum depth of subexpressions to include inline; " +

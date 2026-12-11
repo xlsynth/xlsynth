@@ -74,6 +74,7 @@ message CodegenFlagsProto {
   bool reset_active_low = 15;
   bool reset_asynchronous = 16;
   bool reset_data_path = 17;
+  bool remove_redundant_resets = 48;
   bool use_system_verilog = 18;
   bool separate_lines = 19;
   int64 max_inline_depth = 35;

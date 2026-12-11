@@ -82,6 +82,9 @@ absl::StatusOr<bool> BlockFinalizationPass::RunInternal(
     }
   }
   for (Block* block : blocks_to_process) {
+    // RemoveStages deletes the scheduled block. A later clone may reuse its
+    // address and otherwise inherit a detached query engine from lowering.
+    context.opt_context.Abandon(block);
     XLS_RETURN_IF_ERROR(RemoveStages(absl::down_cast<ScheduledBlock*>(block),
                                      package, options, results)
                             .status());

@@ -19,11 +19,11 @@
 #include <variant>
 #include <vector>
 
-#include "gmock/gmock.h"
-#include "gtest/gtest.h"
 #include "absl/base/casts.h"
 #include "absl/functional/overload.h"
 #include "absl/status/statusor.h"
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
 #include "xls/codegen_v_1_5/block_conversion_pass.h"
 #include "xls/common/status/matchers.h"
 #include "xls/ir/bits.h"
@@ -35,6 +35,7 @@
 #include "xls/ir/register.h"
 #include "xls/ir/scheduled_builder.h"
 #include "xls/ir/source_location.h"
+#include "xls/passes/bdd_query_engine.h"
 #include "xls/passes/pass_base.h"
 
 namespace xls::codegen {
@@ -208,6 +209,26 @@ TEST_F(BlockFinalizationPassTest, ResetAndPortOrder) {
 
   EXPECT_THAT(p->blocks(),
               Each(Pointee(Property(&Block::IsScheduled, IsFalse()))));
+}
+
+TEST_F(BlockFinalizationPassTest, ReleasesAnalysisOfReplacedBlock) {
+  auto p = CreatePackage();
+  ScheduledBlockBuilder sbb(TestName(), p.get());
+  BValue one = sbb.Literal(UBits(1, 1));
+  sbb.StartStage(one, one);
+  sbb.EndStage(one, one, one);
+  XLS_ASSERT_OK_AND_ASSIGN(Block * scheduled, sbb.Build());
+
+  // Channel lowering populates this cache. A later block could be allocated
+  // at the same address and pick up an engine detached from its old block.
+  BlockConversionContext context;
+  context.opt_context.SharedQueryEngine<BddQueryEngine>(scheduled);
+  ASSERT_EQ(context.opt_context.ListQueryEngines().size(), 1);
+  PassResults results;
+  EXPECT_THAT(BlockFinalizationPass().Run(p.get(), BlockConversionPassOptions(),
+                                          &results, context),
+              IsOkAndHolds(true));
+  EXPECT_TRUE(context.opt_context.ListQueryEngines().empty());
 }
 
 TEST_F(BlockFinalizationPassTest, Idempotency) {

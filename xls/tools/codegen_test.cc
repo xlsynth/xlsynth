@@ -15,19 +15,24 @@
 #include "xls/tools/codegen.h"
 
 #include <memory>
+#include <optional>
 
-#include "gmock/gmock.h"
-#include "gtest/gtest.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
 #include "xls/codegen/codegen_options.h"
 #include "xls/common/status/matchers.h"
 #include "xls/common/status/status_macros.h"
+#include "xls/ir/bits.h"
+#include "xls/ir/block.h"
 #include "xls/ir/function.h"
 #include "xls/ir/function_builder.h"
 #include "xls/ir/ir_test_base.h"
 #include "xls/ir/package.h"
+#include "xls/ir/register.h"
+#include "xls/ir/value.h"
 #include "xls/tools/codegen_flags.pb.h"
 #include "xls/tools/scheduling_options_flags.pb.h"
 
@@ -98,6 +103,91 @@ TEST_F(CodegenTest, CombinationalDoesNotRequireTimingOptions) {
 
   XLS_EXPECT_OK(ScheduleAndCodegen(p.get(), scheduling_flags, codegen_flags,
                                    /*with_delay_model=*/false));
+}
+
+TEST_F(CodegenTest, ResetRemovalPreservesConstantRegisterCleanup) {
+  auto p = CreatePackage();
+  FunctionBuilder fb("zero", p.get());
+  fb.Literal(UBits(0, 8));
+  XLS_ASSERT_OK_AND_ASSIGN(Function * f, fb.Build());
+  XLS_ASSERT_OK(p->SetTop(f));
+  CodegenFlagsProto flags;
+  flags.set_generator(GENERATOR_KIND_PIPELINE);
+  flags.set_codegen_version(CODEGEN_VERSION_ONE_DOT_FIVE);
+  flags.set_flop_inputs(true);
+  flags.set_flop_outputs(true);
+  flags.set_input_valid_signal("in_valid");
+  flags.set_output_valid_signal("out_valid");
+  flags.set_reset("rst");
+  flags.set_reset_data_path(true);
+  flags.set_remove_redundant_resets(true);
+  SchedulingOptionsFlagsProto scheduling;
+  scheduling.set_pipeline_stages(3);
+  scheduling.set_delay_model("unit");
+  XLS_ASSERT_OK(ScheduleAndConvertToBlock(p.get(), scheduling, flags,
+                                          /*with_delay_model=*/true)
+                    .status());
+
+  // The zero result matches its reset value, so the output data register
+  // should disappear entirely. Only the valid pipeline remains.
+  XLS_ASSERT_OK_AND_ASSIGN(Block * block, p->GetTopAsBlock());
+  EXPECT_FALSE(block->GetRegisters().empty());
+  for (Register* reg : block->GetRegisters()) {
+    EXPECT_EQ(reg->type(), p->GetBitsType(1)) << reg->name();
+  }
+}
+
+TEST_F(CodegenTest, BlockToVerilogOnlyQualifiesTheNamedResult) {
+  auto p = CreatePackage();
+  BlockBuilder bb("example", p.get());
+  bb.AddClockPort("clk");
+  BValue rst = bb.ResetPort("rst", {});
+  BValue en = bb.InputPort("en", p->GetBitsType(1));
+  BValue data = bb.InputPort("data", p->GetBitsType(8));
+  BValue a = bb.InsertRegister("a", data, rst, Value(UBits(0, 8)), en);
+  BValue b =
+      bb.InsertRegister("b", bb.Reverse(data), rst, Value(UBits(0, 8)), en);
+  XLS_ASSERT_OK_AND_ASSIGN(
+      Register * valid,
+      bb.block()->AddRegister("v", p->GetBitsType(1), Value(UBits(0, 1))));
+  BValue v = bb.RegisterRead(valid);
+  bb.RegisterWrite(valid, en, /*load_enable=*/std::nullopt, rst);
+  bb.OutputPort("result", bb.Add(a, b));
+  bb.OutputPort("valid", v);
+  bb.OutputPort("debug", b);
+  XLS_ASSERT_OK_AND_ASSIGN(Block * block, bb.Build());
+  XLS_ASSERT_OK(p->SetTop(block));
+  CodegenFlagsProto flags;
+  flags.set_generator(GENERATOR_KIND_PIPELINE);
+  flags.set_input_valid_signal("en");
+  flags.set_output_valid_signal("valid");
+  flags.set_output_port_name("result");
+  flags.set_remove_redundant_resets(true);
+
+  XLS_ASSERT_OK_AND_ASSIGN(auto rtl, BlockToVerilog(p.get(), flags));
+  EXPECT_THAT(rtl.verilog_text, HasSubstr("===== Pipe stage 0:"));
+  XLS_ASSERT_OK_AND_ASSIGN(Register * payload, block->GetRegister("a"));
+  XLS_ASSERT_OK_AND_ASSIGN(Register * debug, block->GetRegister("b"));
+  EXPECT_FALSE(payload->reset_value().has_value());
+  EXPECT_TRUE(debug->reset_value().has_value());
+  EXPECT_TRUE(valid->reset_value().has_value());
+}
+
+TEST_F(CodegenTest, ResetRemovalPreservesLayoutWhenNothingIsRemoved) {
+  auto p = CreatePackage();
+  BlockBuilder bb("example", p.get());
+  bb.AddClockPort("clk");
+  BValue rst = bb.ResetPort("rst", {});
+  BValue data = bb.InputPort("data", p->GetBitsType(8));
+  bb.OutputPort("out", bb.InsertRegister("q", data, rst, Value(UBits(0, 8))));
+  XLS_ASSERT_OK_AND_ASSIGN(Block * block, bb.Build());
+  XLS_ASSERT_OK(p->SetTop(block));
+  CodegenFlagsProto flags;
+  flags.set_generator(GENERATOR_KIND_PIPELINE);
+  XLS_ASSERT_OK_AND_ASSIGN(auto before, BlockToVerilog(p.get(), flags));
+  flags.set_remove_redundant_resets(true);
+  XLS_ASSERT_OK_AND_ASSIGN(auto after, BlockToVerilog(p.get(), flags));
+  EXPECT_EQ(before.verilog_text, after.verilog_text);
 }
 
 TEST_F(CodegenTest, CodegenOptionsFromProtoPropagatesMaxTraceVerbosity) {

@@ -599,6 +599,50 @@ class CodeGenMainTest(parameterized.TestCase):
     ).decode('utf-8')
     self._compare_to_golden(verilog)
 
+  @parameterized.named_parameters(
+      (
+          'function',
+          NOT_ADD_IR,
+          'not_add',
+          [
+              '--input_valid_signal=in_valid',
+              '--output_valid_signal=result_valid',
+              '--output_port_name=result',
+          ],
+          4,
+      ),
+      ('streaming_proc', NEG_PROC_IR, 'neg_proc', [], 3),
+  )
+  def test_remove_redundant_resets(self, ir, top, port_flags, payload_count):
+    ir_file = self.create_tempfile(content=ir)
+    block_ir = self.create_tempfile()
+    subprocess.check_call(
+        [
+            CODEGEN_MAIN_PATH,
+            f'--top={top}',
+            '--generator=pipeline',
+            '--codegen_version=1.5',
+            '--delay_model=unit',
+            '--pipeline_stages=2',
+            '--reset=rst',
+            '--reset_data_path=true',
+            '--remove_redundant_resets',
+            *port_flags,
+            f'--output_block_ir_path={block_ir.full_path}',
+            ir_file.full_path,
+        ],
+        stdout=subprocess.DEVNULL,
+    )
+    with open(block_ir.full_path, 'r') as f:
+      registers = [line for line in f if line.strip().startswith('reg ')]
+    # Only the input, inter-stage and output valid bits still need a reset.
+    self.assertLen([reg for reg in registers if 'bits[1]' in reg], 3)
+    self.assertLen(
+        [reg for reg in registers if 'bits[32]' in reg], payload_count
+    )
+    for reg in registers:
+      self.assertEqual('reset_value=' in reg, 'bits[1]' in reg, reg)
+
   def test_high_ii_with_register_sharing(self):
     ir_file = self.create_tempfile(content=HIGH_II_PROC_IR)
     output_blk = self.create_tempfile()

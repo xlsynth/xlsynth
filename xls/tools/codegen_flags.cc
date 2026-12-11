@@ -109,6 +109,9 @@ ABSL_FLAG(bool, reset_active_low, false,
 ABSL_FLAG(bool, reset_asynchronous, false,
           "Whether the reset signal is asynchronous.");
 ABSL_FLAG(bool, reset_data_path, true, "Whether to also reset the datapath.");
+ABSL_FLAG(bool, remove_redundant_resets, false,
+          "In codegen 1.5, remove register resets proven unobservable. Data "
+          "outputs with an associated valid signal may change while invalid.");
 ABSL_FLAG(bool, use_system_verilog, true,
           "If true, emit SystemVerilog otherwise emit Verilog.");
 ABSL_FLAG(bool, separate_lines, false,
@@ -435,6 +438,7 @@ static absl::StatusOr<bool> SetOptionsFromFlags(CodegenFlagsProto& proto) {
   POPULATE_FLAG(reset_active_low);
   POPULATE_FLAG(reset_asynchronous);
   POPULATE_FLAG(reset_data_path);
+  POPULATE_FLAG(remove_redundant_resets);
   POPULATE_FLAG(use_system_verilog);
   POPULATE_FLAG(separate_lines);
   POPULATE_FLAG(max_inline_depth);

@@ -62,7 +62,8 @@ compound_passes: [
       "opt_pass<bitwise_recombine>",
       "opt_pass<dce>",
       "opt_pass<dataflow>",
-      "opt_pass<dce>"
+      "opt_pass<dce>",
+      "register_reset_removal"
     ]
     comment: "Clean up the block IR & run some useful optimizations."
   }

@@ -30,6 +30,7 @@
 #include "xls/common/init_xls.h"
 #include "xls/common/status/status_macros.h"
 #include "xls/ir/ir_parser.h"
+#include "xls/ir/package.h"
 #include "xls/ir/verifier.h"
 #include "xls/tools/codegen.h"
 #include "xls/tools/codegen_flags.h"
@@ -57,6 +58,11 @@ absl::Status RealMain(std::string_view ir_path) {
 
   XLS_ASSIGN_OR_RETURN(verilog::CodegenResult codegen_result,
                        BlockToVerilog(p.get(), codegen_flags_proto));
+
+  if (!absl::GetFlag(FLAGS_output_block_ir_path).empty()) {
+    XLS_RETURN_IF_ERROR(SetFileContents(
+        absl::GetFlag(FLAGS_output_block_ir_path), p->DumpIr()));
+  }
 
   std::string verilog_path = absl::GetFlag(FLAGS_output_verilog_path);
   if (!verilog_path.empty()) {

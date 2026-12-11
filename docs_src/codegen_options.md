@@ -32,7 +32,8 @@ codegen can generate files useful for understanding or integrating the RTL.
     during the scheduling pipeline.
 -   `--output_block_ir_path` is the path to the "block IR" representation of the
     design, a post-scheduling IR that is timed and includes registers, ports,
-    etc.
+    and control signals. `block_to_verilog_main` also accepts this flag to save
+    the block after any reset removal.
 -   `--output_signature_path` is the path to the signature textproto. The
     signature describes the ports, channels, external memories, etc.
 -   `--output_verilog_line_map_path` is the path to the verilog line map
@@ -314,6 +315,48 @@ Some names can be set at codegen via the following flags:
     (synchronous by default).
 -   `--reset_data_path` sets if the datapath should also be reset. True by
     default.
+-   `--remove_redundant_resets` enables per-register reset removal in codegen
+    1.5 and `block_to_verilog_main`. It defaults to false. Keep
+    `--reset_data_path=true` for selective removal. For a register with one
+    writer and a synchronous reset, XLS can remove the reset if there are no
+    observable uses, or if a load is guaranteed before any observable use.
+    For example, a valid bit that clears on reset and can only rise when the
+    payload loads makes that payload's reset redundant. For multibit registers
+    XLS can also prove that an earlier operation must have loaded the data,
+    even if the pipeline stalls between the load and the use. An always-visible
+    use such as a debug output keeps the register's reset. If the analysis
+    reaches its complexity limit, it keeps the reset.
+
+    An invalid payload can be unknown at startup or retain a previous word
+    across a later reset. Leave this option disabled if reset must clear
+    internal data or if a consumer observes payloads while valid is low.
+    For a pipelined function, use
+    `--reset=rst --input_valid_signal=in_valid --output_valid_signal=out_valid
+    --remove_redundant_resets` to qualify the result. Streaming sends use the
+    valid port in the channel metadata. An existing block's pipeline signature
+    can also identify a single data output and its valid signal.
+
+    An internal channel can use this contract if every instance forwards
+    both data and valid to a streaming output of the top block or to an
+    XLS FIFO. A bypassing FIFO can expose invalid data on its pop port,
+    so the pass also checks that every receiver ignores that data while
+    `pop_valid` is low. The pass follows direct connections through wrappers.
+    An unqualified consumer, a valid signal from another instance, or a
+    custom FIFO wrapper blocks removal.
+
+    The analysis also recognizes conditional uses inside the block, including
+    mux arms, one-hot selections, priority selections, and enabled writes.
+    Only the default zero-clamping gate masks data for this analysis.
+    An observable gate forwards its input. Custom gate and partial-product
+    formats can observe all of their explicit inputs even when the result
+    is unused. XLS preserves those inputs and assumes that templates do
+    not observe other internal signals. Programmatic overrides of operations
+    other than gates, assertions and partial products disable the pass.
+    Apply the synchronous reset before observing the design. The pass keeps
+    load enables unchanged and preserves asynchronous resets.
+    For existing Block IR with register feedback, pass
+    `--generator=combinational` to `block_to_verilog_main` to disable pipeline
+    layout. This preserves the block's registers.
 
 # Codegen Mapping
 

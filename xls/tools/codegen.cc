@@ -46,6 +46,7 @@
 #include "xls/codegen_v_1_5/block_conversion_pass.h"
 #include "xls/codegen_v_1_5/codegen.h"
 #include "xls/codegen_v_1_5/convert_to_block.h"
+#include "xls/codegen_v_1_5/register_reset_removal_pass.h"
 #include "xls/common/status/ret_check.h"
 #include "xls/common/status/status_macros.h"
 #include "xls/estimators/delay_model/delay_estimator.h"
@@ -346,6 +347,7 @@ absl::StatusOr<verilog::CodegenOptions> CodegenOptionsFromProto(
                     p.reset_data_path());
     }
   }
+  options.remove_redundant_resets(p.remove_redundant_resets());
 
   if (p.has_package_interface()) {
     options.package_interface(p.package_interface());
@@ -668,6 +670,16 @@ absl::StatusOr<verilog::CodegenResult> BlockToVerilog(
         absl::StrFormat("Top `%s` is not a block.", top_fb->name()));
   }
   Block* top_block = top_fb->AsBlockOrDie();
+
+  // Block IR inputs bypass the scheduled-IR conversion pipeline.
+  if (options.remove_redundant_resets()) {
+    codegen::BlockConversionContext context;
+    PassResults results;
+    XLS_RETURN_IF_ERROR(
+        codegen::RegisterResetRemovalPass()
+            .Run(p, {.codegen_options = options}, &results, context)
+            .status());
+  }
 
   verilog::VerilogLineMap verilog_line_map;
   verilog::CodegenResidualData residual_data;
