@@ -18,6 +18,7 @@
 #include <iterator>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -119,40 +120,48 @@ class CollectNameRefs : public AstNodeVisitorWithDefault {
     return it->second.name_refs;
   }
 
-  absl::flat_hash_set<const NameDef*> ConstLetsDefinedPrior(
-      const Pos start) const {
+  std::vector<const NameDef*> ConstLetsDefinedPrior(const Pos start) const {
     return NameDefsDefinedPriorInternal(start,
                                         [](const NameDef* nd, bool used_in_ta) {
                                           return is_const(nd) || used_in_ta;
                                         });
   }
 
-  absl::flat_hash_set<const NameDef*> NameDefsDefinedPrior(
-      const Pos start) const {
+  std::vector<const NameDef*> NameDefsDefinedPrior(const Pos start) const {
     return NameDefsDefinedPriorInternal(start,
                                         [](const NameDef* nd, bool used_in_ta) {
                                           return !is_const(nd) && !used_in_ta;
                                         });
   }
 
-  absl::flat_hash_map<const NameDef*,
-                      absl::flat_hash_set<const TypeRefTypeAnnotation*>>
-  TypesDefinedPrior(const Pos start) const {
-    absl::flat_hash_map<const NameDef*,
-                        absl::flat_hash_set<const TypeRefTypeAnnotation*>>
-        result;
+  const absl::flat_hash_set<const TypeRefTypeAnnotation*>& TypeRefsForDef(
+      const NameDef* name_def) const {
+    return type_refs_.at(name_def);
+  }
+
+  std::vector<const NameDef*> TypesDefinedPrior(const Pos start) const {
+    std::vector<const NameDef*> result;
     for (const auto& [name_def, type_refs] : type_refs_) {
       // Don't include top-level type definitions.
       std::optional<const ModuleMember*> module_member =
           name_def->owner()->FindMemberWithName(name_def->identifier());
       if (!module_member.has_value() && name_def->span().start() < start) {
-        result.emplace(name_def, type_refs);
+        result.push_back(name_def);
       }
     }
+    absl::c_sort(result, InSourceOrder);
     return result;
   }
 
  private:
+  // Capture order determines the generated struct layout and parametric
+  // bindings. Use definition order, breaking ties for shared source locations
+  // by identifier, so hash iteration order cannot affect the generated IR.
+  static bool InSourceOrder(const NameDef* a, const NameDef* b) {
+    return std::tie(a->span().start(), a->identifier()) <
+           std::tie(b->span().start(), b->identifier());
+  }
+
   struct NameRefInfo {
     bool any_used_in_type_annotation;
     absl::flat_hash_set<const NameRef*> name_refs;
@@ -183,17 +192,18 @@ class CollectNameRefs : public AstNodeVisitorWithDefault {
     return let->is_const();
   }
 
-  absl::flat_hash_set<const NameDef*> NameDefsDefinedPriorInternal(
+  std::vector<const NameDef*> NameDefsDefinedPriorInternal(
       const Pos start,
       std::function<bool(const NameDef*, bool)> name_def_filter) const {
-    absl::flat_hash_set<const NameDef*> result;
+    std::vector<const NameDef*> result;
     for (const auto& [name_def, info] : name_ref_info_) {
       if (name_def->span().start() < start) {
         if (name_def_filter(name_def, info.any_used_in_type_annotation)) {
-          result.insert(name_def);
+          result.push_back(name_def);
         }
       }
     }
+    absl::c_sort(result, InSourceOrder);
     return result;
   }
 
@@ -318,12 +328,12 @@ class LambdaRewriter : public AstNodeRecursiveVisitor {
       }
     }
 
-    for (const auto& [original_nd, trtas] :
+    for (const NameDef* original_nd :
          collect_nr.TypesDefinedPrior(span.start())) {
       if (!parametric_nds.contains(original_nd)) {
-        XLS_RETURN_IF_ERROR(
-            ReplaceTypeRefTypeAnnotations(module, original_nd, trtas, &bindings,
-                                          parametric_nds, node_replacements));
+        XLS_RETURN_IF_ERROR(ReplaceTypeRefTypeAnnotations(
+            module, original_nd, collect_nr.TypeRefsForDef(original_nd),
+            &bindings, parametric_nds, node_replacements));
       }
     }
 
@@ -529,7 +539,7 @@ class LambdaRewriter : public AstNodeRecursiveVisitor {
 
   absl::Status ReplaceTypeRefTypeAnnotations(
       Module* module, const NameDef* original_nd,
-      absl::flat_hash_set<const TypeRefTypeAnnotation*> trtas,
+      const absl::flat_hash_set<const TypeRefTypeAnnotation*>& trtas,
       LambdaStructBindings* bindings,
       absl::flat_hash_set<const NameDef*>& parametric_nds,
       absl::flat_hash_map<const AstNode*, AstNode*>& node_replacements) {

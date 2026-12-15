@@ -17,10 +17,12 @@
 #include <filesystem>
 #include <memory>
 #include <string_view>
+#include <vector>
 
-#include "gtest/gtest.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
 #include "xls/common/status/matchers.h"
 #include "xls/dslx/create_import_data.h"
 #include "xls/dslx/frontend/ast.h"
@@ -31,6 +33,46 @@
 
 namespace xls::dslx {
 namespace {
+
+using ::testing::ElementsAre;
+
+TEST(SemanticsAnalysisTest, LambdaCapturesInDefinitionOrder) {
+  // Each kind of capture is defined in an order that differs from both
+  // alphabetical order and the order of first use in the lambda.
+  constexpr std::string_view kProgram = R"(
+fn main(xs: u8[2], z: u8, a: u8) -> u8[2] {
+  type Wide = u16;
+  type Byte = u8;
+  const SCALE: u8 = u8:3;
+  const OFFSET: u8 = u8:1;
+  let m = a ^ z;
+  map(xs, |v: u8| {
+    let t: Byte = v + m + OFFSET;
+    let scaled = (t as Wide) * (SCALE as Wide);
+    (scaled as u8) + a + z
+  })
+}
+)";
+  auto import_data = CreateImportDataForTest();
+  XLS_ASSERT_OK_AND_ASSIGN(
+      TypecheckedModule tm,
+      ParseAndTypecheck(kProgram, "fake_path.x", "the_module", &import_data));
+
+  const std::vector<StructDef*> structs = tm.module->GetStructDefs();
+  ASSERT_EQ(structs.size(), 1);
+  const StructDef* capture = structs.front();
+  EXPECT_THAT(capture->GetMemberNames(), ElementsAre("z", "a", "m"));
+
+  std::vector<std::string_view> bindings;
+  for (const ParametricBinding* binding : capture->parametric_bindings()) {
+    bindings.push_back(binding->name_def()->identifier());
+  }
+  EXPECT_THAT(bindings,
+              ElementsAre("Wide_ls", "Byte_ls", "parametric_type_for_SCALE",
+                          "SCALE_lm", "parametric_type_for_OFFSET", "OFFSET_lm",
+                          "parametric_type_for_z", "parametric_type_for_a",
+                          "parametric_type_for_m"));
+}
 
 TEST(SemanticsAnalysisTest, StatefulProcDoubleTypecheck) {
   constexpr std::string_view kProgram = R"(
