@@ -676,8 +676,8 @@ std::vector<PatternTree> GetSumPayloadPatternsInDeclarationOrder(
     CHECK_EQ(fields.size(), variant.size());
     std::vector<std::string_view> names;
     names.reserve(fields.size());
-    for (const auto& [name, pattern] : fields) {
-      names.push_back(name);
+    for (const StructPattern::Field& field : fields) {
+      names.push_back(field.name);
     }
     NamedFieldBindingResult binding =
         BindNamedFields(variant.variant().named_fields(), names);
@@ -687,7 +687,7 @@ std::vector<PatternTree> GetSumPayloadPatternsInDeclarationOrder(
     for (const std::optional<int64_t>& source_index :
          std::get<NamedFieldCorrespondence>(binding)) {
       CHECK(source_index.has_value());
-      result.push_back(fields[*source_index].second);
+      result.push_back(fields[*source_index].pattern);
     }
     return result;
   } else {
