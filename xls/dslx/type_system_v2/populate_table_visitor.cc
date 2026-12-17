@@ -855,12 +855,12 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
     for (int64_t i = 0; i < correspondence.size(); ++i) {
       const int64_t source_index = *correspondence[i];
       payload_types[source_index] = module_.Make<DeclaredMemberTypeAnnotation>(
-          GetPatternSpan(fields[source_index].second), sum_value_type, variant,
+          GetPatternSpan(fields[source_index].pattern), sum_value_type, variant,
           i);
     }
     for (int64_t i = 0; i < fields.size(); ++i) {
       XLS_RETURN_IF_ERROR(
-          BindPatternToType(fields[i].second, payload_types[i]));
+          BindPatternToType(fields[i].pattern, payload_types[i]));
     }
     return absl::OkStatus();
   }
@@ -2363,6 +2363,86 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
     return DefaultHandler(node);
   }
 
+  // Checks the fields of `node` against `def`. Only a final `..` permits
+  // omitted fields; an explicit `field: _` still supplies a field name.
+  absl::Status ValidateStructLetFields(const StructPattern& node,
+                                       const StructDefBase& def) {
+    std::vector<std::string_view> names;
+    names.reserve(node.fields().size());
+    for (const StructPattern::Field& field : node.fields()) {
+      names.push_back(field.name);
+    }
+    NamedFieldBindingResult result = BindNamedFields(def.named_fields(), names);
+    if (const auto* unknown = std::get_if<UnknownNamedField>(&result)) {
+      const StructPattern::Field& field = node.fields()[unknown->source_index];
+      return TypeInferenceErrorStatus(
+          field.label_span.value_or(GetPatternSpan(field.pattern)), nullptr,
+          absl::Substitute("Struct `$0` has no field `$1`", def.identifier(),
+                           field.name),
+          file_table_);
+    }
+    // The parser already rejects duplicate field names.
+    XLS_RET_CHECK(std::holds_alternative<NamedFieldCorrespondence>(result));
+    const auto& slots = std::get<NamedFieldCorrespondence>(result);
+    if (node.rest_span().has_value() || names.size() == slots.size()) {
+      return absl::OkStatus();
+    }
+    std::vector<std::string> missing;
+    for (int64_t i = 0; i < slots.size(); ++i) {
+      if (!slots[i].has_value()) {
+        missing.push_back(absl::StrCat("`", def.members()[i]->name(), "`"));
+      }
+    }
+    return TypeInferenceErrorStatus(
+        node.span(), nullptr,
+        absl::Substitute("Pattern for struct `$0` is missing $1 $2. "
+                         "Use `..` to ignore remaining fields.",
+                         def.identifier(),
+                         missing.size() == 1 ? "field" : "fields",
+                         absl::StrJoin(missing, ", ")),
+        file_table_);
+  }
+
+  // Annotates each child of `node` with its member type and returns the
+  // type variable shared by the pattern and `let`.
+  absl::StatusOr<const NameRef*> AnnotateStructLetPattern(
+      const Let* let, const StructPattern* node, const NameRef* variable) {
+    XLS_RET_CHECK(node->struct_ref().has_value());
+    TypeAnnotation* struct_ref = *node->struct_ref();
+    XLS_ASSIGN_OR_RETURN(std::optional<StructOrProcRef> ref,
+                         GetStructOrProcRef(struct_ref, import_data_));
+    if (!ref.has_value() || ref->def->kind() != AstNodeKind::kStructDef) {
+      return TypeInferenceErrorStatus(
+          struct_ref->span(), nullptr,
+          absl::Substitute("Expected a struct type in let pattern; got `$0`.",
+                           struct_ref->ToString()),
+          file_table_);
+    }
+    XLS_RETURN_IF_ERROR(ValidateStructLetFields(*node, *ref->def));
+
+    // In `let S { x } = make_s(i);`, resolve the call before projecting
+    // from its result (e.g. S<8>). Sharing the RHS variable with bare S
+    // would require its parametrics too early. In contrast, an explicit
+    // `let S<8> { x } = S { x: 1 };` must constrain the RHS literal.
+    if (let->type_annotation() == nullptr && ref->def->IsParametric() &&
+        ref->parametrics.empty()) {
+      XLS_RETURN_IF_ERROR(table_.SetTypeAnnotation(
+          let, module_.Make<TypeVariableTypeAnnotation>(variable)));
+      XLS_ASSIGN_OR_RETURN(variable,
+                           DefineTypeVariable(node, "struct_pattern"));
+    }
+    XLS_RETURN_IF_ERROR(table_.SetTypeAnnotation(node, struct_ref));
+    auto* type = module_.Make<TypeVariableTypeAnnotation>(variable);
+    for (const StructPattern::Field& field : node->fields()) {
+      const AstNode* child = ToAstNode(field.pattern);
+      XLS_RETURN_IF_ERROR(DefineAndSetTypeVariable(child, "pattern_child"));
+      XLS_RETURN_IF_ERROR(table_.SetTypeAnnotation(
+          child, module_.Make<MemberTypeAnnotation>(
+                     GetPatternSpan(field.pattern), type, field.name)));
+    }
+    return variable;
+  }
+
   absl::Status HandleLet(const Let* node) override {
     VLOG(5) << "HandleLet: " << node->ToString();
     XLS_ASSIGN_OR_RETURN(
@@ -2372,6 +2452,10 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
                                ? std::nullopt
                                : std::make_optional(node->type_annotation())));
     XLS_RETURN_IF_ERROR(table_.SetTypeVariable(node->rhs(), variable));
+    if (const auto* pattern = std::get_if<StructPattern*>(&node->pattern())) {
+      XLS_ASSIGN_OR_RETURN(variable,
+                           AnnotateStructLetPattern(node, *pattern, variable));
+    }
     XLS_RETURN_IF_ERROR(table_.SetTypeVariable(node, variable));
     XLS_RETURN_IF_ERROR(
         table_.SetTypeVariable(ToAstNode(node->pattern()), variable));
@@ -2563,27 +2647,27 @@ class PopulateInferenceTableVisitor : public PopulateTableVisitor,
     const ColonRef* constructor = pattern.constructor_ref();
     std::vector<std::string_view> names;
     names.reserve(payload->fields().size());
-    for (const auto& [name, child_pattern] : payload->fields()) {
-      names.push_back(name);
+    for (const StructPattern::Field& field : payload->fields()) {
+      names.push_back(field.name);
     }
     NamedFieldBindingResult result = BindNamedFields(fields, names);
     if (const auto* unknown = std::get_if<UnknownNamedField>(&result)) {
-      const auto& [name, child_pattern] =
+      const StructPattern::Field& field =
           payload->fields()[unknown->source_index];
       return TypeInferenceErrorStatus(
-          GetPatternSpan(child_pattern), nullptr,
+          GetPatternSpan(field.pattern), nullptr,
           absl::Substitute("Constructor `$0` has no member `$1`.",
-                           constructor->ToString(), name),
+                           constructor->ToString(), field.name),
           file_table_);
     } else if (const auto* duplicate =
                    std::get_if<DuplicateNamedField>(&result)) {
-      const auto& [name, child_pattern] =
+      const StructPattern::Field& field =
           payload->fields()[duplicate->source_index];
       return TypeInferenceErrorStatus(
-          GetPatternSpan(child_pattern), nullptr,
+          GetPatternSpan(field.pattern), nullptr,
           absl::Substitute("Duplicate payload pattern for `$0` in "
                            "constructor `$1`.",
-                           name, constructor->ToString()),
+                           field.name, constructor->ToString()),
           file_table_);
     } else {
       NamedFieldCorrespondence& correspondence =
