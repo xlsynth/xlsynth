@@ -96,7 +96,6 @@
 #include "xls/dslx/type_system_v2/type_system_tracer.h"
 #include "xls/dslx/type_system_v2/unify_type_annotations.h"
 #include "xls/dslx/type_system_v2/validate_concrete_type.h"
-#include "xls/dslx/warning_collector.h"
 
 namespace xls::dslx {
 namespace {
@@ -343,27 +342,26 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
  public:
   InferenceTableConverterImpl(
       InferenceTable& table, Module& module, ImportData& import_data,
-      WarningCollector& warning_collector, TypeInfo* base_type_info,
-      const FileTable& file_table, std::unique_ptr<TypeSystemTracer> tracer,
+      TypeInfo* base_type_info, const FileTable& file_table,
+      std::unique_ptr<TypeSystemTracer> tracer,
       std::unique_ptr<SemanticsAnalysis> semantics_analysis,
       TypeInferenceErrorHandler error_handler,
       absl::optional_ref<TraitDeriver> trait_deriver)
       : table_(table),
         module_(module),
         import_data_(import_data),
-        warning_collector_(warning_collector),
         base_type_info_(base_type_info),
         file_table_(file_table),
         tracer_(std::move(tracer)),
         semantics_analysis_(std::move(semantics_analysis)),
         error_handler_(error_handler),
-        evaluator_(CreateEvaluator(table_, module_, import_data_,
-                                   warning_collector_, *this, *tracer_)),
+        evaluator_(
+            CreateEvaluator(table_, module_, import_data_, *this, *tracer_)),
         resolver_(TypeAnnotationResolver::Create(
             module, table, file_table,
             /*error_generator=*/*this, *evaluator_,
-            /*parametric_struct_instantiator=*/*this, *tracer_,
-            warning_collector_, import_data_, simplified_type_annotation_cache_,
+            /*parametric_struct_instantiator=*/*this, *tracer_, import_data_,
+            simplified_type_annotation_cache_,
             MakeResolverErrorHandler(error_handler),
             [&](std::optional<const ParametricContext*> parametric_context,
                 const Invocation* invocation) {
@@ -377,7 +375,7 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
         module_trait_manager_(CreateModuleTraitManager(
             module, import_data, table, trait_deriver, *tracer_)),
         constant_collector_(CreateConstantCollector(
-            table_, module_, import_data_, warning_collector_, file_table_,
+            table_, module_, import_data_, file_table_,
             /*converter=*/*this, *evaluator_,
             /*parametric_struct_instantiator=*/*this, *tracer_)),
         fast_concretizer_(FastConcretizer::Create(file_table)) {}
@@ -1624,8 +1622,8 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
         foreign_resolver = TypeAnnotationResolver::Create(
             *details.callee->owner(), table_, file_table_,
             /*error_generator=*/*this, /*evaluator=*/*evaluator_,
-            /*parametric_struct_instantiator=*/*this, *tracer_,
-            warning_collector_, import_data_, simplified_type_annotation_cache_,
+            /*parametric_struct_instantiator=*/*this, *tracer_, import_data_,
+            simplified_type_annotation_cache_,
             MakeResolverErrorHandler(error_handler_),
             [&](std::optional<const ParametricContext*> parametric_context,
                 const Invocation* invocation) {
@@ -1694,7 +1692,7 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
       if (fmt->macro() == "assert_fmt!") {
         for (int i = 0; i < fmt->args().size(); ++i) {
           if (!ConstexprEvaluator::EvaluateToValue(
-                   &import_data_, ti, &warning_collector_,
+                   &import_data_, ti, &import_data_.typecheck_warnings(),
                    table_.GetParametricEnv(parametric_context), fmt->args()[i])
                    .ok()) {
             return NotConstantErrorStatus(fmt->args()[i]->span(),
@@ -1825,9 +1823,9 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
       }
     }
 
-    XLS_RETURN_IF_ERROR(
-        ValidateConcreteType(table_, parametric_context, node, type->get(), *ti,
-                             warning_collector_, import_data_, file_table_));
+    XLS_RETURN_IF_ERROR(ValidateConcreteType(
+        table_, parametric_context, node, type->get(), *ti,
+        import_data_.typecheck_warnings(), import_data_, file_table_));
 
     if (NeedsMetaType(table_, node)) {
       MetaType meta_type((*type)->CloneToUnique());
@@ -2374,7 +2372,7 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
           // expressions.
           if (!evaluated_value.ok()) {
             evaluated_value = ConstexprEvaluator::EvaluateToValue(
-                &import_data_, ti, &warning_collector_,
+                &import_data_, ti, &import_data_.typecheck_warnings(),
                 table_.GetParametricEnv(parametric_context), value.value);
             if (!evaluated_value.ok()) {
               return NotConstantErrorStatus(value.value->span(), value.value,
@@ -2900,7 +2898,7 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
           type_info->GetConstExpr(discriminant);
       if (!evaluated_value.ok()) {
         evaluated_value = ConstexprEvaluator::EvaluateToValue(
-            &import_data_, type_info, &warning_collector_,
+            &import_data_, type_info, &import_data_.typecheck_warnings(),
             table_.GetParametricEnv(parametric_context), discriminant);
         if (!evaluated_value.ok()) {
           return NotConstantErrorStatus(discriminant->span(), discriminant,
@@ -4718,7 +4716,6 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
   InferenceTable& table_;
   Module& module_;
   ImportData& import_data_;
-  WarningCollector& warning_collector_;
   TypeInfo* const base_type_info_;
   const FileTable& file_table_;
   std::unique_ptr<TypeSystemTracer> tracer_;
@@ -4782,8 +4779,7 @@ class InferenceTableConverterImpl : public InferenceTableConverter,
 absl::StatusOr<std::unique_ptr<InferenceTableConverter>>
 CreateInferenceTableConverter(
     InferenceTable& table, Module& module, ImportData& import_data,
-    WarningCollector& warning_collector, const FileTable& file_table,
-    std::unique_ptr<TypeSystemTracer> tracer,
+    const FileTable& file_table, std::unique_ptr<TypeSystemTracer> tracer,
     std::unique_ptr<SemanticsAnalysis> semantics_analysis,
     TypeInferenceErrorHandler error_handler,
     absl::optional_ref<TraitDeriver> trait_deriver) {
@@ -4793,9 +4789,8 @@ CreateInferenceTableConverter(
                        import_data.type_info_owner().New(
                            import_data.file_table(), TypeInfo::kRootName));
   return std::make_unique<InferenceTableConverterImpl>(
-      table, module, import_data, warning_collector, type_info, file_table,
-      std::move(tracer), std::move(semantics_analysis), error_handler,
-      trait_deriver);
+      table, module, import_data, type_info, file_table, std::move(tracer),
+      std::move(semantics_analysis), error_handler, trait_deriver);
 }
 
 }  // namespace xls::dslx
