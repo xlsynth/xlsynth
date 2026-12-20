@@ -237,7 +237,8 @@ bool xls_dslx_parse_and_typecheck(
     struct xls_dslx_import_data* import_data, char** error_out,
     struct xls_dslx_typechecked_module** result_out);
 
-// Converts `tm` to unoptimized IR using its owning import data.
+// Converts `tm` to unoptimized IR (with proc-scoped channels) using its owning
+// import data.
 // Free the returned IR or error string with `xls_c_str_free`.
 bool xls_dslx_typechecked_module_to_ir(
     const struct xls_dslx_typechecked_module* tm,
@@ -261,7 +262,8 @@ bool xls_dslx_typechecked_module_clone_removing_members(
 void xls_dslx_typechecked_module_free(struct xls_dslx_typechecked_module* tm);
 
 // Converts the checked module using the import data that owns it. The
-// resulting IR contains the full unoptimized package with source positions.
+// resulting IR contains the full unoptimized package with source positions
+// and proc-scoped channels.
 bool xls_dslx_typechecked_module_convert_to_ir(
     struct xls_dslx_typechecked_module* tm,
     struct xls_dslx_import_data* import_data, char** error_out, char** ir_out);
