@@ -14,15 +14,14 @@
 
 #include "xls/passes/select_to_bitwise_ops_pass.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
-#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "xls/common/status/status_macros.h"
@@ -33,6 +32,7 @@
 #include "xls/ir/node_util.h"
 #include "xls/ir/nodes.h"
 #include "xls/ir/op.h"
+#include "xls/ir/type.h"
 #include "xls/ir/value.h"
 #include "xls/passes/lazy_ternary_query_engine.h"
 #include "xls/passes/optimization_pass.h"
@@ -44,10 +44,7 @@
 namespace xls {
 namespace {
 
-// Depth cap for the xor-delta fold below: together with the `visited` set,
-// recursion stays bounded so that deeply nested (or adversarially shaped) IR
-// cannot exhaust the stack. A fold that would exceed the cap is a conservative
-// miss, never an incorrect answer.
+// Bound recursion even when every pair of nodes is distinct.
 constexpr int64_t kMaxXorFoldDepth = 1000;
 
 // Flattens `node` into its non-concat pieces, most-significant first: the same
@@ -84,11 +81,7 @@ void FlattenConcats(Node* node, std::vector<Node*>& pieces) {
 // the query engine for fully-known pieces, and pieces together the full-width
 // difference.
 //
-// The fold is recursive but bounded: `depth` is capped at kMaxXorFoldDepth, and
-// `visited` guarantees that each distinct (a, b) pair is folded at most once
-// per top-level call, with the first occurrence winning. Shared sub-structure
-// or overly deep inputs therefore yield a conservative miss rather than
-// unbounded work.
+// Memoize each pair of nodes so shared subexpressions are folded only once.
 std::optional<Bits> TryFoldXorDelta(
     Node* a, Node* b, const QueryEngine& query_engine,
     absl::flat_hash_map<std::pair<Node*, Node*>, std::optional<Bits>>& memo,
@@ -228,21 +221,10 @@ std::optional<XorCasePattern> MatchXorCase(Node* xor_arm, Node* other_arm,
 // applies as long as they provably differ by a fully-known constant; see
 // TryFoldXorDelta above.
 //
-absl::StatusOr<bool> MaybeConvertSelectToBitwiseOps(
-    Node* node, const QueryEngine& query_engine) {
-  if (!node->GetType()->IsBits()) {
-    return false;
-  }
-
-  // Determine the selector and two arms of the binary mux.
-  XLS_ASSIGN_OR_RETURN(std::optional<BinarySelectView> mux,
-                       MatchBinarySelectLike(node));
-  if (!mux.has_value()) {
-    return false;
-  }
-  Node* selector = mux->selector;
-  Node* on_false = mux->on_false;
-  Node* on_true = mux->on_true;
+absl::StatusOr<bool> MaybeConvertXorSelect(Node* node,
+                                           const BinarySelectView& mux,
+                                           const QueryEngine& query_engine) {
+  auto [selector, on_false, on_true] = mux;
 
   // Find a pair (base, c) such that one arm is `xor(base, c)` and the other
   // arm is `base`. `xor_arm_is_case_one` records whether the xor arm is
@@ -327,6 +309,156 @@ absl::StatusOr<bool> MaybeConvertSelectToBitwiseOps(
   return true;
 }
 
+// A binary test may use either polarity. Avoid creating a second NOT when
+// the original predicate is already inverted.
+absl::StatusOr<Node*> PredicateForValue(Node* bit, bool value) {
+  if (value) {
+    return bit;
+  }
+  if (bit->op() == Op::kNot) {
+    return bit->operand(0);
+  }
+  return bit->function_base()->MakeNode<UnOp>(bit->loc(), bit, Op::kNot);
+}
+
+absl::StatusOr<Node*> MaskValue(Node* value, Node* enable) {
+  if (value->BitCountOrDie() == 0) {
+    return value;
+  }
+  FunctionBase* f = value->function_base();
+  Node* mask = enable;
+  if (value->BitCountOrDie() > 1) {
+    XLS_ASSIGN_OR_RETURN(
+        mask, f->MakeNode<ExtendOp>(value->loc(), enable,
+                                    value->BitCountOrDie(), Op::kSignExt));
+  }
+  return f->MakeNode<NaryOp>(value->loc(), std::vector<Node*>{value, mask},
+                             Op::kAnd);
+}
+
+// Follow the data operand through operations that copy bits or insert zeros.
+// For shifts and dynamic slices, only the data needs to be zero. The amount
+// can be arbitrary. If the tested word is a concat, each operand is zero
+// when the word is zero.
+bool IsZeroWhenWordIsZero(Node* value, Node* word) {
+  while (true) {
+    if (value == word || (word->Is<Concat>() && value->HasUser(word))) {
+      return true;
+    }
+    if (!value->OpIn({Op::kBitSlice, Op::kDynamicBitSlice, Op::kReverse,
+                      Op::kSignExt, Op::kZeroExt, Op::kShll, Op::kShrl,
+                      Op::kShra})) {
+      return false;
+    }
+    value = value->operand(0);
+  }
+}
+
+// Keep the nonzero mask on unrelated pieces. If no mask can be removed,
+// leave the select intact.
+absl::StatusOr<std::optional<Node*>> SimplifyNonzeroArm(
+    Node* arm, Node* x, Node* selector, bool nonzero_when_true) {
+  auto from_x = [x](Node* n) { return IsZeroWhenWordIsZero(n, x); };
+  if (from_x(arm)) {
+    return arm;
+  }
+  if (!arm->Is<Concat>() ||
+      std::none_of(arm->operands().begin(), arm->operands().end(), from_x)) {
+    return std::nullopt;
+  }
+  Node* enabled = nullptr;
+  std::vector<Node*> pieces(arm->operands().begin(), arm->operands().end());
+  for (Node*& piece : pieces) {
+    if (from_x(piece)) {
+      continue;
+    }
+    if (enabled == nullptr) {
+      XLS_ASSIGN_OR_RETURN(enabled,
+                           PredicateForValue(selector, nonzero_when_true));
+    }
+    XLS_ASSIGN_OR_RETURN(piece, MaskValue(piece, enabled));
+  }
+  if (enabled == nullptr) {
+    return arm;
+  }
+  return arm->function_base()->MakeNode<Concat>(arm->loc(), pieces);
+}
+
+// (x != 0) ? x : fallback = x | (fallback & sign_ext(x == 0)).
+// Drop redundant masks even inside a concat so overlapping selects can
+// share the bits they have in common.
+absl::StatusOr<bool> MaybeFactorZeroTest(
+    Node* node, const std::optional<BinarySelectView>& mux,
+    absl::flat_hash_map<std::pair<Node*, Node*>, Node*>& masked_fallbacks) {
+  // New nodes would need stage assignments in scheduled IR.
+  if (node->function_base()->IsScheduled()) {
+    return false;
+  }
+
+  Node* x;
+  Node* fallback;
+  Node* nonzero;
+  bool zero_when_true = false;
+  if (mux.has_value()) {
+    if (mux->on_false == mux->on_true) {
+      return false;
+    }
+    const bool inverted = mux->selector->op() == Op::kNot;
+    Node* test = inverted ? mux->selector->operand(0) : mux->selector;
+    if (test->op() == Op::kOrReduce) {
+      x = test->operand(0);
+    } else if (test->OpIn({Op::kEq, Op::kNe}) &&
+               IsLiteralZero(test->operand(1))) {
+      x = test->operand(0);
+    } else if (test->OpIn({Op::kEq, Op::kNe}) &&
+               IsLiteralZero(test->operand(0))) {
+      x = test->operand(1);
+    } else {
+      return false;
+    }
+    zero_when_true = (test->op() == Op::kEq) != inverted;
+    fallback = zero_when_true ? mux->on_true : mux->on_false;
+    Node* arm = zero_when_true ? mux->on_false : mux->on_true;
+    XLS_ASSIGN_OR_RETURN(
+        std::optional<Node*> simplified,
+        SimplifyNonzeroArm(arm, x, mux->selector, !zero_when_true));
+    if (!simplified.has_value()) {
+      return false;
+    }
+    nonzero = *simplified;
+  } else {
+    // An indexed select can express the same test by returning its index
+    // for every nonzero case.
+    Select* sel = node->As<Select>();
+    x = sel->selector();
+    if (sel->cases().empty() || x->GetType() != sel->GetType() ||
+        sel->get_case(0) == x || sel->default_value().value_or(x) != x) {
+      return false;
+    }
+    for (Node* arm : sel->cases().subspan(1)) {
+      if (arm != x) {
+        return false;
+      }
+    }
+    fallback = sel->get_case(0);
+    nonzero = x;
+  }
+
+  // This pass runs after CSE. Share the masked fallback across selects.
+  Node*& masked = masked_fallbacks[{x, fallback}];
+  if (masked == nullptr) {
+    XLS_ASSIGN_OR_RETURN(Node * zero,
+                         mux.has_value()
+                             ? PredicateForValue(mux->selector, zero_when_true)
+                             : CompareLiteral(x, 0, Op::kEq));
+    XLS_ASSIGN_OR_RETURN(masked, MaskValue(fallback, zero));
+  }
+  XLS_RETURN_IF_ERROR(node->ReplaceUsesWithNew<NaryOp>(
+                              std::vector<Node*>{nonzero, masked}, Op::kOr)
+                          .status());
+  return true;
+}
+
 }  // namespace
 
 absl::StatusOr<bool> SelectToBitwiseOpsPass::RunOnFunctionBaseInternal(
@@ -336,22 +468,32 @@ absl::StatusOr<bool> SelectToBitwiseOpsPass::RunOnFunctionBaseInternal(
     return false;
   }
 
-  // The rewrite only needs to prove arms fully known; ternary analysis is
-  // sufficient for that and is much cheaper than range analysis.
+  // Ternary analysis suffices to find known XOR deltas.
   auto query_engine = UnionQueryEngine::Of(
       StatelessQueryEngine(),
       context.SharedQueryEngine<LazyTernaryQueryEngine>(func));
   XLS_RETURN_IF_ERROR(query_engine.Populate(func).status());
 
-  // The rewrite produces xor/and/sign-ext nodes and never another select, so a
-  // single pass over the original node list is sufficient.
+  absl::flat_hash_map<std::pair<Node*, Node*>, Node*> masked_fallbacks;
   XLS_ASSIGN_OR_RETURN(std::vector<Node*> topo_sort_nodes,
                        context.TopoSort(func));
   bool changed = false;
   for (Node* node : topo_sort_nodes) {
-    XLS_ASSIGN_OR_RETURN(bool node_changed,
-                         MaybeConvertSelectToBitwiseOps(node, query_engine));
-    changed = changed || node_changed;
+    if (!node->GetType()->IsBits()) {
+      continue;
+    }
+    XLS_ASSIGN_OR_RETURN(std::optional<BinarySelectView> mux,
+                         MatchBinarySelectLike(node));
+    bool node_changed = false;
+    if (mux.has_value()) {
+      XLS_ASSIGN_OR_RETURN(node_changed,
+                           MaybeConvertXorSelect(node, *mux, query_engine));
+    }
+    if (!node_changed && (mux.has_value() || node->Is<Select>())) {
+      XLS_ASSIGN_OR_RETURN(node_changed,
+                           MaybeFactorZeroTest(node, mux, masked_fallbacks));
+    }
+    changed |= node_changed;
   }
   return changed;
 }
